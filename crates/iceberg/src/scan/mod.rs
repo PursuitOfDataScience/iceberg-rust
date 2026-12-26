@@ -87,7 +87,10 @@ fn collect_scan_field_ids(
     column_names
         .iter()
         .map(|column_name| {
-            if is_metadata_column_name(column_name) {
+            // A column of the table is what its own name means, `_file` included.
+            if is_metadata_column_name(column_name)
+                && schema.as_struct().field_by_name(column_name).is_none()
+            {
                 return get_metadata_field_id(column_name);
             }
 
@@ -835,7 +838,7 @@ mod tests {
     use parquet::file::properties::WriterProperties;
     use uuid::Uuid;
 
-    use super::{resolve_column_stats_columns, resolve_field_id};
+    use super::{collect_scan_field_ids, resolve_column_stats_columns, resolve_field_id};
     use crate::arrow::{
         ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions, schema_to_arrow_schema,
     };
@@ -899,6 +902,21 @@ mod tests {
 
         let table_scan = table.scan().select_all().build().unwrap();
         assert!(table_scan.column_names.is_none());
+    }
+
+    #[test]
+    fn test_select_a_column_named_like_a_metadata_column() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(7, "_file", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let ids = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            collect_scan_field_ids(&schema, Some(&names), true).unwrap()
+        };
+        assert_eq!(ids(&["_file", "_pos"]), [7, RESERVED_FIELD_ID_POS]);
     }
 
     #[test]
