@@ -61,7 +61,7 @@ use crate::metadata_columns::{
 };
 use crate::runtime::Runtime;
 use crate::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
-use crate::spec::{Datum, PartitionSpec, Struct};
+use crate::spec::{DataFileFormat, Datum, PartitionSpec, Struct};
 use crate::table::check_read_restrictions;
 use crate::{Error, ErrorKind};
 
@@ -100,11 +100,11 @@ impl ArrowReader {
         let stream: ArrowRecordBatchStream = if concurrency_limit_data_files == 1 {
             Box::pin(
                 tasks
-                    .and_then(move |task| task_reader.clone().process(task))
                     .map_err(|err| {
                         Error::new(ErrorKind::Unexpected, "file scan task generate failed")
                             .with_source(err)
                     })
+                    .and_then(move |task| task_reader.clone().process(task))
                     .try_flatten(),
             )
         } else {
@@ -152,6 +152,15 @@ struct FileScanTaskReader {
     runtime: Runtime,
 }
 
+/// The error for a file that is not Parquet, which only its manifest entry says: its footer reads
+/// as that of a corrupt file.
+pub(crate) fn unsupported_format(content: &str, format: DataFileFormat) -> Error {
+    Error::new(
+        ErrorKind::FeatureUnsupported,
+        format!("Reading a {content} file in {format} format is not supported, only Parquet is"),
+    )
+}
+
 // Borrow an existing selection, or enumerate all groups for a whole-file scan.
 fn candidate_row_groups(
     selected_row_groups: Option<&[usize]>,
@@ -164,7 +173,25 @@ fn candidate_row_groups(
 }
 
 impl FileScanTaskReader {
+    /// Opens the task's file and reads it, naming the file in every error, whether opening it
+    /// failed or a batch later on did.
     async fn process(self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
+        let path = task.data_file_path().to_string();
+        let opened = match task.data_file_format() {
+            DataFileFormat::Parquet => self.read_parquet(task).await,
+            other => Err(unsupported_format("data", other)),
+        };
+        match opened {
+            Ok(stream) => {
+                Ok(Box::pin(stream.map_err(move |err| {
+                    err.with_context("data_file", path.as_str())
+                })))
+            }
+            Err(err) => Err(err.with_context("data_file", path)),
+        }
+    }
+
+    async fn read_parquet(self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
         // A known-empty data file contributes no rows, regardless of predicates or deletes.
         if task.record_count() == Some(0) {
             return Ok(Box::pin(futures::stream::empty()));
@@ -1157,6 +1184,46 @@ mod tests {
                 assert_eq!(batches.len(), 1);
                 let ids = batches[0].column(0).as_primitive::<Int32Type>();
                 assert_eq!(ids.values(), &[1, 2, 3]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_errors_name_the_file_and_a_format_that_is_not_parquet() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("data").display().to_string();
+        std::fs::write(&path, "not a Parquet file at all").unwrap();
+        for (format, kind, message) in [
+            (
+                DataFileFormat::Parquet,
+                crate::ErrorKind::Unexpected,
+                "Parquet",
+            ),
+            (
+                DataFileFormat::Orc,
+                crate::ErrorKind::FeatureUnsupported,
+                "Reading a data file in orc format is not supported",
+            ),
+        ] {
+            let task = || {
+                let task = record_count_task(&path, 25, Some(1));
+                FileScanTask::builder()
+                    .with_data_file_path(path.clone())
+                    .with_data_file_format(format)
+                    .with_file_size_in_bytes(25)
+                    .with_start(0)
+                    .with_length(25)
+                    .with_schema(task.schema_ref())
+                    .with_project_field_ids(vec![1])
+                    .with_case_sensitive(true)
+                    .build()
+                    .unwrap()
+            };
+            for concurrency in [1, 2] {
+                let error = read_tasks(vec![task()], concurrency).await.unwrap_err();
+                assert_eq!(error.kind(), kind, "{error}");
+                assert!(error.to_string().contains(message), "{error}");
+                assert_eq!(error.context(), [("data_file", path.clone())]);
             }
         }
     }

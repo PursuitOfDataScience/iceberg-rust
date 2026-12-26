@@ -31,6 +31,7 @@ use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
     validate_equality_ids,
 };
+use crate::arrow::reader::unsupported_format;
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::delete_vector::DeleteVector;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
@@ -368,6 +369,12 @@ impl CachingDeleteFileLoader {
         del_filter: DeleteFilter,
         schema: SchemaRef,
     ) -> Result<DeleteFileContext> {
+        let format = task.file_format();
+        if !matches!(format, DataFileFormat::Parquet | DataFileFormat::Puffin) {
+            return Err(
+                unsupported_format("delete", format).with_context("delete_file", task.file_path())
+            );
+        }
         match task.file_type() {
             DataContentType::PositionDeletes => {
                 // A V3 deletion vector arrives as a PositionDeletes entry whose deletes live in
@@ -1677,6 +1684,34 @@ mod tests {
         );
         assert_eq!(error.kind(), ErrorKind::Unexpected);
         assert!(error.retryable());
+    }
+
+    #[tokio::test]
+    async fn test_load_deletes_reports_a_format_that_is_not_parquet() {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_scan_tasks = setup(tmp_dir.path());
+        let task = &file_scan_tasks[0];
+        let delete = FileScanTaskDeleteFile::builder()
+            .with_file_path("deletes.avro".to_string())
+            .with_file_size_in_bytes(1)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Avro)
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap();
+        let error = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current())
+            .load_deletes(&[delete], task.schema_ref())
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+        assert!(
+            error
+                .message()
+                .contains("a delete file in avro format is not supported"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
