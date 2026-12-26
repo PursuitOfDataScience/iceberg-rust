@@ -24,7 +24,7 @@ use arrow_array::{
     Array as ArrowArray, ArrayRef, Int32Array, Int64Array, ListArray, MapArray, RecordBatch,
     RecordBatchOptions, RunArray, StructArray,
 };
-use arrow_cast::cast;
+use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_schema::{
     DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     SchemaRef,
@@ -496,7 +496,14 @@ impl PromotePlan {
     ) -> Result<ArrayRef> {
         match self {
             PromotePlan::PassThrough => Ok(Arc::clone(array)),
-            PromotePlan::Cast(target_type) => Ok(cast(array.as_ref(), target_type)?),
+            PromotePlan::Cast(target_type) => {
+                // `safe` would make a null of a value that does not fit.
+                let strict = CastOptions {
+                    safe: false,
+                    ..Default::default()
+                };
+                Ok(cast_with_options(array.as_ref(), target_type, &strict)?)
+            }
             PromotePlan::Struct {
                 fields,
                 children,

@@ -572,6 +572,15 @@ impl FileScanTaskReader {
                 task.partition(),
             )?;
 
+            // The columns of the predicate have to be readable too, projected or not.
+            ArrowReader::get_arrow_projection_mask(
+                &iceberg_field_ids.iter().copied().collect::<Vec<_>>(),
+                task.schema(),
+                record_batch_stream_builder.parquet_schema(),
+                record_batch_stream_builder.schema(),
+                use_position_fallback,
+            )?;
+
             row_filter_predicates.push(ArrowReader::build_scan_predicate(
                 &predicate,
                 record_batch_stream_builder.parquet_schema(),
@@ -579,7 +588,15 @@ impl FileScanTaskReader {
                 task.schema(),
             )?);
 
-            if self.row_group_filtering_enabled {
+            // Only the row filter converts what the file holds.
+            let prunable = !ArrowReader::filters_timestamp_in_other_unit(
+                &iceberg_field_ids,
+                &field_id_map,
+                record_batch_stream_builder.parquet_schema(),
+                task.schema(),
+            );
+
+            if prunable && self.row_group_filtering_enabled {
                 let candidates = candidate_row_groups(
                     selected_row_group_indices.as_deref(),
                     record_batch_stream_builder.metadata().num_row_groups(),
@@ -594,7 +611,7 @@ impl FileScanTaskReader {
                 )?);
             }
 
-            if self.bloom_filter_enabled {
+            if prunable && self.bloom_filter_enabled {
                 let candidates = candidate_row_groups(
                     selected_row_group_indices.as_deref(),
                     record_batch_stream_builder.metadata().num_row_groups(),
@@ -628,7 +645,7 @@ impl FileScanTaskReader {
                 }
             }
 
-            if self.row_selection_enabled {
+            if prunable && self.row_selection_enabled {
                 row_selection = ArrowReader::get_row_selection_for_filter_predicate(
                     &predicate,
                     record_batch_stream_builder.metadata(),
@@ -933,7 +950,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
     use arrow_cast::cast;
-    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema, TimeUnit};
     use futures::TryStreamExt;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::basic::Compression;
@@ -1310,6 +1327,136 @@ mod tests {
         writer.close().unwrap();
 
         (file_path, expected_micros)
+    }
+
+    /// Reads a file of an `id` from 0 on and the column `x`, neither with a field id, as a
+    /// table that names them finds it.
+    async fn read_migrated(
+        x: ArrayRef,
+        table_type: PrimitiveType,
+        filter: Option<crate::expr::Predicate>,
+        project_field_ids: Vec<i32>,
+    ) -> crate::Result<Vec<RecordBatch>> {
+        use crate::expr::Bind;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.parquet").to_str().unwrap().to_string();
+        let ids = Arc::new(Int32Array::from_iter_values(0..x.len() as i32)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids), ("x", x)]).unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let schema = Schema::builder().with_fields(vec![
+            NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(2, "x", Type::Primitive(table_type)).into(),
+        ]);
+        let schema = Arc::new(schema.build().unwrap());
+        let names = NameMapping::new(vec![
+            MappedField::new(Some(1), vec!["id".to_string()], vec![]),
+            MappedField::new(Some(2), vec!["x".to_string()], vec![]),
+        ]);
+        let filter = filter.map(|f| f.bind(schema.clone(), true).unwrap());
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(project_field_ids)
+            .with_name_mapping(Some(Arc::new(names)))
+            .with_case_sensitive(true)
+            .with_predicate(filter)
+            .build()
+            .unwrap();
+        let options = ReaderOptions::builder()
+            .with_row_group_filtering_enabled(true)
+            .with_row_selection_enabled(true)
+            .build();
+        ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_options(options)
+            .build()
+            .read(Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream)?
+            .stream()
+            .try_collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_timestamps_of_any_unit_and_zone_are_read_and_filtered() {
+        use arrow_array::types::Int64Type;
+
+        use crate::expr::Reference;
+        use crate::spec::Datum;
+
+        // Whole seconds, so that every unit holds them, one of them before 1970.
+        let seconds = [1_767_323_045_i64, 1_767_398_400, -86_401];
+        let micros = seconds.map(|s| s * 1_000_000);
+        for (unit, per_second) in [
+            (TimeUnit::Millisecond, 1_000),
+            (TimeUnit::Microsecond, 1_000_000),
+            (TimeUnit::Nanosecond, 1_000_000_000),
+        ] {
+            for zone in [None, Some(Arc::from("UTC"))] {
+                let column = Int64Array::from_iter_values(seconds.iter().map(|s| s * per_second));
+                let column = cast(&column, &DataType::Timestamp(unit, zone)).unwrap();
+                for ty in [PrimitiveType::Timestamp, PrimitiveType::Timestamptz] {
+                    let read = async |filter, id| {
+                        let batches = read_migrated(column.clone(), ty.clone(), filter, vec![id]);
+                        let batches = batches.await.unwrap();
+                        let values = batches.iter().flat_map(|batch| {
+                            let values = cast(batch.column(0), &DataType::Int64).unwrap();
+                            values.as_primitive::<Int64Type>().values().to_vec()
+                        });
+                        values.collect::<Vec<_>>()
+                    };
+                    assert_eq!(read(None, 2).await, micros);
+
+                    let at = |micros| match ty {
+                        PrimitiveType::Timestamp => Datum::timestamp_micros(micros),
+                        _ => Datum::timestamptz_micros(micros),
+                    };
+                    let x = || Reference::new("x");
+                    for (filter, want) in [
+                        (x().greater_than(at(0)), vec![0, 1]),
+                        (x().less_than(at(0)), vec![2]),
+                        (x().equal_to(at(micros[1])), vec![1]),
+                        (x().less_than(at(micros[0] + 1)), vec![0, 2]),
+                        (x().greater_than_or_equal_to(at(micros[0] - 1)), vec![0, 1]),
+                        (x().is_in([at(micros[0]), at(micros[2])]), vec![0, 2]),
+                        (x().is_null(), vec![]),
+                    ] {
+                        let what = format!("{filter} on {unit:?} as {ty}");
+                        assert_eq!(read(Some(filter), 1).await, want, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_column_of_another_type_is_an_error_and_not_null() {
+        use crate::expr::Reference;
+        use crate::spec::Datum;
+
+        let text = Arc::new(StringArray::from(vec!["1", "2"])) as ArrayRef;
+        let filter = Reference::new("x").greater_than(Datum::int(1));
+        for (filter, id) in [(None, 2), (Some(filter), 1)] {
+            let read = read_migrated(text.clone(), PrimitiveType::Int, filter, vec![id]).await;
+            let message = read.unwrap_err().to_string();
+            assert!(
+                message.contains("Cannot read column x as int: the file stores it as string"),
+                "{message}"
+            );
+        }
+        // Text that does not say that it is text.
+        let bytes = cast(&text, &DataType::Binary).unwrap();
+        let filter = Some(Reference::new("x").equal_to(Datum::string("2")));
+        let batches = read_migrated(bytes, PrimitiveType::String, filter, vec![2]).await;
+        let batches = batches.unwrap();
+        assert_eq!(batches[0].column(0).as_string::<i32>().value(0), "2");
     }
 
     /// Writes a single-column Parquet file encrypted with `encryption_key`, then reads it

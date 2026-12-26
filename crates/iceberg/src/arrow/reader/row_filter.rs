@@ -27,6 +27,7 @@ use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
@@ -276,6 +277,38 @@ impl ArrowReader {
         }
 
         Ok(predicates)
+    }
+
+    /// Whether one of these columns holds a timestamp in another unit than the table's, as a
+    /// file that a migration registered may. Its statistics, page index and bloom filters are
+    /// numbers in the file's unit, which a predicate in the table's cannot be compared with.
+    pub(super) fn filters_timestamp_in_other_unit(
+        field_ids: &HashSet<i32>,
+        field_id_map: &HashMap<i32, usize>,
+        parquet_schema: &SchemaDescriptor,
+        schema: &Schema,
+    ) -> bool {
+        field_ids.iter().any(|id| {
+            let Some(column) = field_id_map.get(id).map(|&idx| parquet_schema.column(idx)) else {
+                return false;
+            };
+            let stored = match (column.logical_type_ref(), column.converted_type()) {
+                (Some(LogicalType::Timestamp(timestamp)), _) => timestamp.unit,
+                (None, ConvertedType::TIMESTAMP_MILLIS) => TimeUnit::MILLIS,
+                (None, ConvertedType::TIMESTAMP_MICROS) => TimeUnit::MICROS,
+                _ => return false,
+            };
+            let table = match schema
+                .field_by_id(*id)
+                .map(|field| field.field_type.as_ref())
+            {
+                Some(Type::Primitive(
+                    PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs,
+                )) => TimeUnit::NANOS,
+                _ => TimeUnit::MICROS,
+            };
+            stored != table
+        })
     }
 
     pub(super) fn get_selected_row_group_indices(

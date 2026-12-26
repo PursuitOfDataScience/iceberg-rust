@@ -23,7 +23,8 @@ mod context;
 use context::*;
 mod task;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -45,7 +46,8 @@ use crate::metadata_columns::{
 };
 use crate::runtime::Runtime;
 use crate::spec::{
-    DataContentType, MAIN_BRANCH, Schema, SchemaRef, SnapshotRef, SortOrderRef, StructType,
+    DataContentType, DataFile, Datum, MAIN_BRANCH, PrimitiveLiteral, PrimitiveType, Schema,
+    SchemaRef, SnapshotRef, SortOrderRef, StructType,
 };
 use crate::table::{Table, check_read_restrictions};
 use crate::util::available_parallelism;
@@ -111,6 +113,41 @@ fn collect_scan_field_ids(
             Ok(field_id)
         })
         .collect()
+}
+
+/// `data_file` without the timestamp bounds that may be in another unit than the table's.
+///
+/// Java and PyIceberg register an existing Parquet file with the bounds from its footer as they
+/// are, whatever unit they count, and nothing in the manifest says so. A table that such a file
+/// was added to has a name mapping. Read as microseconds, milliseconds from the years 1653 to
+/// 2286 are within 116 days of 1970, and nanoseconds from the end of February 1970 on are after
+/// 2100. So are few real dates, and a file with one is opened rather than skipped.
+fn without_doubtful_timestamp_bounds(data_file: &DataFile) -> DataFile {
+    const DAY: u64 = 86_400_000_000;
+    let doubtful = |bound: &Datum| match (bound.data_type(), bound.literal()) {
+        (PrimitiveType::Timestamp | PrimitiveType::Timestamptz, PrimitiveLiteral::Long(micros)) => {
+            !(116 * DAY..=47_482 * DAY).contains(&micros.unsigned_abs())
+        }
+        // Milliseconds and microseconds, read as nanoseconds.
+        (
+            PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs,
+            PrimitiveLiteral::Long(nanos),
+        ) => nanos.unsigned_abs() < 116 * DAY * 1_000,
+        _ => false,
+    };
+    let mut data_file = data_file.clone();
+    let bounds = data_file.lower_bounds.iter().chain(&data_file.upper_bounds);
+    let doubtful: HashSet<i32> = bounds
+        .filter(|(_, bound)| doubtful(bound))
+        .map(|(&id, _)| id)
+        .collect();
+    data_file
+        .lower_bounds
+        .retain(|id, _| !doubtful.contains(id));
+    data_file
+        .upper_bounds
+        .retain(|id, _| !doubtful.contains(id));
+    data_file
 }
 
 /// Resolves the columns to keep statistics for into their field ids and types.
@@ -754,11 +791,12 @@ impl TableScan {
             }
 
             // skip any data file whose metrics don't match this scan's filter
-            if !InclusiveMetricsEvaluator::eval(
-                snapshot_bound_predicate,
-                manifest_entry_context.manifest_entry.data_file(),
-                false,
-            )? {
+            let data_file = manifest_entry_context.manifest_entry.data_file();
+            let data_file = match manifest_entry_context.name_mapping {
+                Some(_) => Cow::Owned(without_doubtful_timestamp_bounds(data_file)),
+                None => Cow::Borrowed(data_file),
+            };
+            if !InclusiveMetricsEvaluator::eval(snapshot_bound_predicate, &data_file, false)? {
                 return Ok(());
             }
         }
@@ -838,7 +876,10 @@ mod tests {
     use parquet::file::properties::WriterProperties;
     use uuid::Uuid;
 
-    use super::{collect_scan_field_ids, resolve_column_stats_columns, resolve_field_id};
+    use super::{
+        collect_scan_field_ids, resolve_column_stats_columns, resolve_field_id,
+        without_doubtful_timestamp_bounds,
+    };
     use crate::arrow::{
         ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions, schema_to_arrow_schema,
     };
@@ -876,6 +917,50 @@ mod tests {
         Catalog, ErrorKind, NamespaceIdent, ReadRestrictions, Result, Runtime, TableCreation,
         TableIdent,
     };
+
+    #[test]
+    fn test_doubtful_timestamp_bounds_are_left_out() {
+        // 2026-01-02T03:04:05 in seconds, which other units multiply.
+        const AT: i64 = 1_767_323_045;
+        let kept = |lower: Datum, upper: Datum| {
+            let file = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path("a.parquet".to_string())
+                .file_format(DataFileFormat::Parquet)
+                .partition(Struct::empty())
+                .record_count(1)
+                .file_size_in_bytes(1)
+                .partition_spec_id(0)
+                .lower_bounds(HashMap::from([(1, lower), (2, Datum::long(1))]))
+                .upper_bounds(HashMap::from([(1, upper), (2, Datum::long(1))]))
+                .build()
+                .unwrap();
+            let file = without_doubtful_timestamp_bounds(&file);
+            assert!(file.lower_bounds.contains_key(&2) && file.upper_bounds.contains_key(&2));
+            assert_eq!(
+                file.lower_bounds.contains_key(&1),
+                file.upper_bounds.contains_key(&1)
+            );
+            file.lower_bounds.contains_key(&1)
+        };
+        let micros = Datum::timestamp_micros;
+        assert!(kept(micros(AT * 1_000_000), micros(AT * 1_000_000 + 1)));
+        assert!(!kept(micros(AT * 1_000), micros(AT * 1_000)));
+        assert!(!kept(
+            micros(AT * 1_000_000_000),
+            micros(AT * 1_000_000_000)
+        ));
+        // As microseconds, the first is a likely date and the second is not.
+        assert!(!kept(
+            micros(1_200_000_000_000_000),
+            micros(AT * 1_000_000_000)
+        ));
+        let nanos = Datum::timestamptz_nanos;
+        assert!(kept(nanos(AT * 1_000_000_000), nanos(AT * 1_000_000_000)));
+        assert!(!kept(nanos(AT * 1_000_000), nanos(AT * 1_000_000)));
+        assert!(!kept(nanos(AT * 1_000), nanos(AT * 1_000)));
+        assert!(kept(Datum::date(1), Datum::date(2)));
+    }
 
     #[tokio::test]
     async fn test_table_scan_columns() {

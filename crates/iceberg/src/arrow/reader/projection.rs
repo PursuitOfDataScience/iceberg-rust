@@ -88,15 +88,35 @@ impl ArrowReader {
             file_type: Option<&PrimitiveType>,
             projected_type: Option<&PrimitiveType>,
         ) -> bool {
+            let is_timestamp = |ty: &PrimitiveType| {
+                matches!(
+                    ty,
+                    PrimitiveType::Timestamp
+                        | PrimitiveType::Timestamptz
+                        | PrimitiveType::TimestampNs
+                        | PrimitiveType::TimestamptzNs
+                )
+            };
             match (file_type, projected_type) {
                 (Some(lhs), Some(rhs)) if lhs == rhs => true,
                 (Some(PrimitiveType::Int), Some(PrimitiveType::Long)) => true,
                 (Some(PrimitiveType::Float), Some(PrimitiveType::Double)) => true,
-                // Not a spec type promotion. Migrated files (for example from `add_files`) can
-                // store `TIMESTAMP(NANOS)` under a microsecond field, and `RecordBatchTransformer`
-                // casts them to microseconds.
-                (Some(PrimitiveType::TimestampNs), Some(PrimitiveType::Timestamp))
-                | (Some(PrimitiveType::TimestamptzNs), Some(PrimitiveType::Timestamptz)) => true,
+                (
+                    Some(PrimitiveType::Date),
+                    Some(PrimitiveType::Timestamp | PrimitiveType::TimestampNs),
+                ) => true,
+                // Not a spec type promotion. Migrated files (for example from `add_files`) hold
+                // timestamps in the unit their writer chose, and with or without a time zone.
+                // The numbers mean the same, as in Java, and `RecordBatchTransformer` casts them
+                // to the table's unit.
+                (Some(lhs), Some(rhs)) if is_timestamp(lhs) && is_timestamp(rhs) => true,
+                // Impala, and older versions of Hive and Spark, store text without saying that
+                // it is text.
+                (Some(PrimitiveType::Binary), Some(PrimitiveType::String)) => true,
+                (
+                    Some(PrimitiveType::Binary),
+                    Some(PrimitiveType::Geometry(_) | PrimitiveType::Geography(_)),
+                ) => true,
                 (
                     Some(PrimitiveType::Decimal {
                         precision: file_precision,
@@ -217,6 +237,9 @@ impl ArrowReader {
         );
         let iceberg_schema = arrow_schema_to_schema(&projected_arrow_schema)?;
 
+        // The first column whose values cannot be read as the table's type. Leaving it out
+        // would return nulls in place of what the file holds.
+        let mut mismatch = None;
         tagged_fields.filter_leaves(|idx, field| {
             // Variant sub-fields: the parent group carries the field id, not the leaf, and
             // `Type::Variant` is not a primitive, so skip the type-promotion check (matching
@@ -230,26 +253,37 @@ impl ArrowReader {
                 return false;
             };
 
-            let iceberg_field = iceberg_schema_of_task.field_by_id(field_id);
-            let parquet_iceberg_field = iceberg_schema.field_by_id(field_id);
-
-            if iceberg_field.is_none() || parquet_iceberg_field.is_none() {
+            let (Some(iceberg_field), Some(parquet_iceberg_field)) = (
+                iceberg_schema_of_task.field_by_id(field_id),
+                iceberg_schema.field_by_id(field_id),
+            ) else {
                 return false;
-            }
+            };
 
             if !type_promotion_is_valid(
-                parquet_iceberg_field
-                    .unwrap()
-                    .field_type
-                    .as_primitive_type(),
-                iceberg_field.unwrap().field_type.as_primitive_type(),
+                parquet_iceberg_field.field_type.as_primitive_type(),
+                iceberg_field.field_type.as_primitive_type(),
             ) {
+                mismatch.get_or_insert_with(|| {
+                    invalid_data!(
+                        "Cannot read column {} as {}: the file stores it as {}",
+                        iceberg_schema_of_task
+                            .name_by_field_id(field_id)
+                            .unwrap_or(&iceberg_field.name),
+                        iceberg_field.field_type,
+                        parquet_iceberg_field.field_type
+                    )
+                });
                 return false;
             }
 
             column_map.entry(field_id).or_default().push(idx);
             true
         });
+
+        if let Some(mismatch) = mismatch {
+            return Err(mismatch);
+        }
 
         // Schema evolution: New columns may not exist in old Parquet files.
         // We only project existing columns; RecordBatchTransformer adds default/NULL values.
