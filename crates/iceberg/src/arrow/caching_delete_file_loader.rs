@@ -638,7 +638,12 @@ impl CachingDeleteFileLoader {
     /// Tells the tasks that wait for an equality delete file why it could not be loaded, and
     /// returns the error for the task that tried.
     fn fail_eq_del_load(sender: tokio::sync::oneshot::Sender<EqDelOutcome>, e: Error) -> Error {
-        let _ = sender.send(Err((e.kind(), e.to_string())));
+        // The text begins with the kind, which goes along as itself.
+        let text = e.to_string();
+        let text = text
+            .strip_prefix(&format!("{} => ", e.kind()))
+            .unwrap_or(&text);
+        let _ = sender.send(Err((e.kind(), text.to_string())));
         e
     }
 

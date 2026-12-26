@@ -28,12 +28,14 @@ use std::sync::atomic::AtomicU64;
 use arrow_schema::{DataType, Field};
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{
-    ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, RowFilter,
+    ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, DEFAULT_BATCH_SIZE, RowFilter,
 };
 use parquet::arrow::{
     PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder, ProjectionMask, RowNumber,
 };
+use parquet::basic::Type as PhysicalType;
 use parquet::encryption::decrypt::FileDecryptionProperties;
+use parquet::file::metadata::ParquetMetaData;
 
 use super::predicate_visitor::residual_for_missing_fields;
 use super::row_lineage::synthesize_row_id_column;
@@ -534,9 +536,12 @@ impl FileScanTaskReader {
 
         let mut record_batch_transformer = record_batch_transformer_builder.build();
 
-        if let Some(batch_size) = self.batch_size {
-            record_batch_stream_builder = record_batch_stream_builder.with_batch_size(batch_size);
-        }
+        let batch_size = rows_per_batch(
+            record_batch_stream_builder.metadata(),
+            &projection_mask,
+            self.batch_size.unwrap_or(DEFAULT_BATCH_SIZE),
+        );
+        record_batch_stream_builder = record_batch_stream_builder.with_batch_size(batch_size);
 
         let delete_filter = delete_filter_rx.await.unwrap()?;
         let eq_delete_sets = delete_filter.build_equality_delete_sets(&task).await?;
@@ -968,6 +973,30 @@ impl ArrowReader {
     }
 }
 
+/// The number of rows for the batches of a file: `wanted`, or fewer if they would not fit.
+///
+/// Text and binary columns are read with 32-bit offsets, so a batch can hold 2 GiB of each of
+/// them. Decoded, a column can be thousands of times larger than it is in the file, which many
+/// writers record. Batches are planned for half of what fits, to leave room for rows that are
+/// larger than the average of their row group.
+fn rows_per_batch(metadata: &ParquetMetaData, projection: &ProjectionMask, wanted: usize) -> usize {
+    const BYTES: i128 = 1 << 30;
+    let mut rows = wanted as i128;
+    for group in metadata.row_groups() {
+        for (leaf, column) in group.columns().iter().enumerate() {
+            if column.column_type() == PhysicalType::BYTE_ARRAY && projection.leaf_included(leaf) {
+                let bytes = column
+                    .unencoded_byte_array_data_bytes()
+                    .unwrap_or_default()
+                    .max(column.uncompressed_size())
+                    .max(1);
+                rows = rows.min(BYTES * i128::from(group.num_rows()) / i128::from(bytes));
+            }
+        }
+    }
+    rows.max(1) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -975,15 +1004,18 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{
+        Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    };
     use arrow_cast::cast;
     use arrow_schema::{DataType, Field, Schema as ArrowSchema, TimeUnit};
     use futures::TryStreamExt;
-    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY, ProjectionMask};
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;
     use tempfile::TempDir;
 
+    use super::rows_per_batch;
     use crate::arrow::test_utils::write_encrypted_parquet;
     use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::io::FileIO;
@@ -998,6 +1030,35 @@ mod tests {
     };
     use crate::test_utils::scan::TableTestFixture;
     use crate::{ReadRestrictions, Runtime};
+
+    #[test]
+    fn batches_are_smaller_where_values_are_large() {
+        // 3,000 rows of the same mebibyte of text, which take little more than that in the file.
+        let keys = Int32Array::from(vec![0; 3000]);
+        let values = Arc::new(StringArray::from(vec!["x".repeat(1 << 20)]));
+        let text = DictionaryArray::new(keys, values);
+        let id = Int32Array::from_iter_values(0..3000);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", text.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(id), Arc::new(text)]);
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+        writer.write(&batch.unwrap()).unwrap();
+        writer.flush().unwrap();
+        let metadata = writer.close().unwrap();
+
+        let leaves = |leaves: Vec<usize>| {
+            ProjectionMask::leaves(metadata.file_metadata().schema_descr(), leaves)
+        };
+        assert_eq!(rows_per_batch(&metadata, &leaves(vec![0, 1]), 8192), 1024);
+        assert_eq!(rows_per_batch(&metadata, &leaves(vec![0, 1]), 100), 100);
+        assert_eq!(rows_per_batch(&metadata, &leaves(vec![0]), 8192), 8192);
+        assert_eq!(
+            rows_per_batch(&metadata, &ProjectionMask::all(), 8192),
+            1024
+        );
+    }
 
     fn record_count_task(path: &str, file_size: u64, record_count: Option<u64>) -> FileScanTask {
         let schema = Schema::builder()
