@@ -29,10 +29,13 @@ use crate::scan::{FileScanTask, FileScanTaskDeleteFile};
 use crate::spec::DataContentType;
 use crate::{Error, ErrorKind, Result};
 
+/// How the load of an equality delete file ended, for the tasks that wait for it.
+pub(crate) type EqDelOutcome = std::result::Result<Arc<EqDeleteSet>, (ErrorKind, String)>;
+
 #[derive(Debug)]
 enum EqDelState {
     Loading(Arc<Notify>),
-    Loaded(Arc<EqDeleteSet>),
+    Ended(EqDelOutcome),
 }
 
 /// State tracking for positional delete files.
@@ -252,11 +255,17 @@ impl DeleteFilter {
         }
     }
 
-    /// Retrieve the equality delete set for a given eq delete file path
+    /// Retrieve the equality delete set for a given eq delete file path. Returns the error
+    /// of its load if that failed.
     pub(crate) async fn get_equality_delete_set_for_delete_file_path(
         &self,
         file_path: &str,
-    ) -> Option<Arc<EqDeleteSet>> {
+    ) -> Result<Option<Arc<EqDeleteSet>>> {
+        let ended = |outcome: &EqDelOutcome| match outcome {
+            Ok(set) => Ok(Some(set.clone())),
+            Err((kind, message)) => Err(Error::new(*kind, message.clone())),
+        };
+
         // Build the `Notified` while holding the read lock. `notified_owned()` records tokio's
         // `notify_waiters_calls` counter at construction and completes on first poll if that
         // counter has since advanced. Reading the counter under the lock guarantees it is taken
@@ -264,19 +273,17 @@ impl DeleteFilter {
         // notification is never missed even though we `.await` after releasing the lock.
         let notified = {
             match self.state.read().unwrap().equality_deletes.get(file_path) {
-                None => return None,
+                None => return Ok(None),
                 Some(EqDelState::Loading(notifier)) => notifier.clone().notified_owned(),
-                Some(EqDelState::Loaded(set)) => {
-                    return Some(set.clone());
-                }
+                Some(EqDelState::Ended(outcome)) => return ended(outcome),
             }
         };
 
         notified.await;
 
         match self.state.read().unwrap().equality_deletes.get(file_path) {
-            Some(EqDelState::Loaded(set)) => Some(set.clone()),
-            _ => unreachable!("Cannot be any other state than loaded"),
+            Some(EqDelState::Ended(outcome)) => ended(outcome),
+            _ => unreachable!("Cannot be any other state than ended"),
         }
     }
 
@@ -294,7 +301,7 @@ impl DeleteFilter {
 
             let Some(set) = self
                 .get_equality_delete_set_for_delete_file_path(delete.file_path())
-                .await
+                .await?
             else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -348,13 +355,13 @@ impl DeleteFilter {
         *entry.lock().unwrap() |= delete_vector;
     }
 
-    /// Stores the equality delete set that `eq_del` delivers, and wakes the tasks
-    /// waiting on `notify`, the notifier from [`Self::try_start_eq_del_load`].
+    /// Stores the equality delete set that `eq_del` delivers, or the error of its load, and
+    /// wakes the tasks waiting on `notify`, the notifier from [`Self::try_start_eq_del_load`].
     pub(crate) fn insert_equality_delete(
         &self,
         delete_file_path: &str,
         notify: Arc<Notify>,
-        eq_del: Receiver<Arc<EqDeleteSet>>,
+        eq_del: Receiver<EqDelOutcome>,
     ) {
         debug_assert!(matches!(
             self.state.read().unwrap().equality_deletes.get(delete_file_path),
@@ -363,12 +370,16 @@ impl DeleteFilter {
         let state = self.state.clone();
         let delete_file_path = delete_file_path.to_string();
         self.runtime.cpu().spawn(async move {
-            let eq_del = eq_del.await.unwrap();
+            // Without an outcome the load was dropped, along with the scan it was for.
+            let outcome = eq_del.await.unwrap_or_else(|_| {
+                let message = format!("The load of '{delete_file_path}' was stopped");
+                Err((ErrorKind::Unexpected, message))
+            });
             {
                 let mut state = state.write().unwrap();
                 state
                     .equality_deletes
-                    .insert(delete_file_path, EqDelState::Loaded(eq_del));
+                    .insert(delete_file_path, EqDelState::Ended(outcome));
             }
             notify.notify_waiters();
         });
@@ -518,12 +529,46 @@ pub(crate) mod tests {
             keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
             fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
         });
-        tx.send(set.clone()).unwrap();
+        tx.send(Ok(set.clone())).unwrap();
 
         let loaded = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
             .await
             .expect("waiter did not wake after the set arrived");
-        assert_eq!(loaded, Some(set));
+        assert_eq!(loaded.unwrap(), Some(set));
+    }
+
+    // A load that failed, or that was dropped, must neither panic nor leave a task waiting.
+    #[tokio::test]
+    async fn test_eq_del_waiters_return_the_error_of_a_failed_load() {
+        let filter = DeleteFilter::new(Runtime::current());
+        for (path, sent, expected) in [
+            (
+                "s3://bucket/missing.parquet",
+                Some(Err((ErrorKind::DataInvalid, "no such file".to_string()))),
+                "no such file",
+            ),
+            ("s3://bucket/dropped.parquet", None, "was stopped"),
+        ] {
+            let notify = filter.try_start_eq_del_load(path).unwrap();
+            let waiter = filter.get_equality_delete_set_for_delete_file_path(path);
+            let mut waiter = Box::pin(waiter);
+            assert!(futures::poll!(&mut waiter).is_pending());
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            filter.insert_equality_delete(path, notify, rx);
+            match sent {
+                Some(outcome) => tx.send(outcome).unwrap(),
+                None => drop(tx),
+            }
+
+            let loaded = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+                .await
+                .expect("waiter did not wake after the load failed");
+            assert!(loaded.unwrap_err().message().contains(expected));
+            // So does a task that asks later.
+            let later = filter.get_equality_delete_set_for_delete_file_path(path);
+            assert!(later.await.unwrap_err().message().contains(expected));
+        }
     }
 
     #[tokio::test]
@@ -764,7 +809,7 @@ pub(crate) mod tests {
         let notify = filter.try_start_eq_del_load(path).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         filter.insert_equality_delete(path, notify, rx);
-        tx.send(Arc::new(set)).unwrap();
+        tx.send(Ok(Arc::new(set))).unwrap();
     }
 
     // Delete files that key on different equality columns must not be merged.

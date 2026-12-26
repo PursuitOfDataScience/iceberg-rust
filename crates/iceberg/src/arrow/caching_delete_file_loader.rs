@@ -25,7 +25,7 @@ use fnv::FnvHashSet;
 use futures::{StreamExt, TryStreamExt};
 use tokio::sync::oneshot::{Receiver, channel};
 
-use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
+use super::delete_filter::{DeleteFilter, EqDelOutcome, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
@@ -169,7 +169,7 @@ enum DeleteFileContext {
         equality_ids: HashSet<i32>,
         /// The table schema pruned to the equality fields; the batches are read as this schema.
         delete_schema: Arc<Schema>,
-        sender: tokio::sync::oneshot::Sender<Arc<EqDeleteSet>>,
+        sender: tokio::sync::oneshot::Sender<EqDelOutcome>,
     },
     // A V3 deletion vector: the raw deletion-vector-v1 blob bytes, the data file whose rows it
     // deletes, and the manifest's expected cardinality. The blob is decoded and validated in the
@@ -441,26 +441,31 @@ impl CachingDeleteFileLoader {
                 let (sender, receiver) = channel();
                 del_filter.insert_equality_delete(task.file_path(), notify, receiver);
 
-                // Per the Iceberg spec, evolve schema for equality deletes but only for the
-                // columns holding the equality_ids, not all table columns.
-                let delete_schema = equality_delete_schema(&schema, &equality_ids_vec)?;
-                let evolved_stream = evolve_equality_delete_stream(
-                    basic_delete_file_loader
-                        .parquet_to_batch_stream(
-                            task.file_path(),
-                            task.file_size_in_bytes(),
-                            task.key_metadata(),
-                        )
-                        .await?,
-                    delete_schema.clone(),
-                )?;
-
-                Ok(DeleteFileContext::FreshEqDel {
-                    batch_stream: evolved_stream,
-                    sender,
-                    delete_schema,
-                    equality_ids: HashSet::from_iter(equality_ids_vec),
-                })
+                let opened = async {
+                    // Per the Iceberg spec, evolve schema for equality deletes but only for the
+                    // columns holding the equality_ids, not all table columns.
+                    let delete_schema = equality_delete_schema(&schema, &equality_ids_vec)?;
+                    let evolved_stream = evolve_equality_delete_stream(
+                        basic_delete_file_loader
+                            .parquet_to_batch_stream(
+                                task.file_path(),
+                                task.file_size_in_bytes(),
+                                task.key_metadata(),
+                            )
+                            .await?,
+                        delete_schema.clone(),
+                    )?;
+                    Ok((evolved_stream, delete_schema))
+                };
+                match opened.await {
+                    Ok((batch_stream, delete_schema)) => Ok(DeleteFileContext::FreshEqDel {
+                        batch_stream,
+                        sender,
+                        delete_schema,
+                        equality_ids: HashSet::from_iter(equality_ids_vec),
+                    }),
+                    Err(e) => Err(Self::fail_eq_del_load(sender, e)),
+                }
             }
 
             DataContentType::Data => Err(Error::new(
@@ -606,15 +611,19 @@ impl CachingDeleteFileLoader {
                 equality_ids,
                 delete_schema,
             } => {
-                let eq_delete_set = Self::parse_equality_deletes_record_batch_stream(
+                let parsed = Self::parse_equality_deletes_record_batch_stream(
                     batch_stream,
                     equality_ids,
                     &delete_schema,
                 )
-                .await?;
+                .await;
+                let eq_delete_set = match parsed {
+                    Ok(set) => set,
+                    Err(e) => return Err(Self::fail_eq_del_load(sender, e)),
+                };
 
                 sender
-                    .send(Arc::new(eq_delete_set))
+                    .send(Ok(Arc::new(eq_delete_set)))
                     .map_err(|_| {
                         Error::new(
                             ErrorKind::Unexpected,
@@ -624,6 +633,13 @@ impl CachingDeleteFileLoader {
                     .map(|_| ParsedDeleteFileContext::EqDel)
             }
         }
+    }
+
+    /// Tells the tasks that wait for an equality delete file why it could not be loaded, and
+    /// returns the error for the task that tried.
+    fn fail_eq_del_load(sender: tokio::sync::oneshot::Sender<EqDelOutcome>, e: Error) -> Error {
+        let _ = sender.send(Err((e.kind(), e.to_string())));
+        e
     }
 
     /// Parses a record batch stream coming from positional delete files
