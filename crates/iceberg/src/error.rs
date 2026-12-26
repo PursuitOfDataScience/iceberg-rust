@@ -348,6 +348,14 @@ impl Error {
     pub fn message(&self) -> &str {
         self.message.as_str()
     }
+
+    /// Return the context added with [`Error::with_context`], in the order it was added.
+    ///
+    /// Users can use this method to take one value out of an error, such as the status
+    /// of an HTTP response, or to print an error without a value that is long.
+    pub fn context(&self) -> &[(&'static str, String)] {
+        &self.context
+    }
 }
 
 macro_rules! define_from_err {
@@ -572,6 +580,19 @@ mod tests {
             s,
             r#"Unexpected, context: { path: /path/to/file, called: send_async } => something wrong happened, source: networking error"#
         )
+    }
+
+    #[test]
+    fn test_error_context_is_returned_in_order() {
+        assert_eq!(generate_error_with_backtrace_disabled().context(), &[
+            ("path", "/path/to/file".to_string()),
+            ("called", "send_async".to_string()),
+        ]);
+        assert!(
+            Error::new(ErrorKind::Unexpected, "nothing to add")
+                .context()
+                .is_empty()
+        );
     }
 
     #[test]
