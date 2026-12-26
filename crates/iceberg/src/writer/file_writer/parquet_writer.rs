@@ -570,9 +570,10 @@ impl MinMaxColAggregator {
 }
 
 impl ParquetWriter {
-    /// Converts parquet files to data files
-    #[allow(dead_code)]
-    pub(crate) async fn parquet_files_to_data_files(
+    /// Describes existing Parquet files as data files of the table, with the metrics their
+    /// footers hold. Columns are matched by name. The partition values are left empty, so the
+    /// caller has to set them for a partitioned table.
+    pub async fn parquet_files_to_data_files(
         file_io: &FileIO,
         file_paths: Vec<String>,
         table_metadata: &TableMetadata,
