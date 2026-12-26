@@ -789,12 +789,37 @@ pub(super) mod _serde {
     };
     use crate::{Error, ErrorKind};
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, Serialize, PartialEq, Eq)]
     #[serde(untagged)]
     pub(super) enum TableMetadataEnum {
         V3(TableMetadataV3),
         V2(TableMetadataV2),
         V1(TableMetadataV1),
+    }
+
+    /// By its version, so that an error says what is wrong. Trying one version after the other
+    /// can only say that none fits.
+    impl<'de> Deserialize<'de> for TableMetadataEnum {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where D: serde::Deserializer<'de> {
+            use serde::de::Error;
+
+            let metadata = serde_json::Value::deserialize(deserializer)?;
+            let version = metadata
+                .get("format-version")
+                .ok_or_else(|| D::Error::missing_field("format-version"))?;
+            match version.as_u64() {
+                Some(1) => serde_json::from_value(metadata).map(Self::V1),
+                Some(2) => serde_json::from_value(metadata).map(Self::V2),
+                Some(3) => serde_json::from_value(metadata).map(Self::V3),
+                _ => {
+                    return Err(D::Error::custom(format!(
+                        "Unsupported table format version: {version}"
+                    )));
+                }
+            }
+            .map_err(D::Error::custom)
+        }
     }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -3690,7 +3715,7 @@ mod tests {
 
         assert_eq!(
             desered.unwrap_err().to_string(),
-            "data did not match any variant of untagged enum TableMetadataEnum"
+            "missing field `sort-orders`"
         )
     }
 
@@ -3704,7 +3729,7 @@ mod tests {
 
         assert_eq!(
             desered.unwrap_err().to_string(),
-            "data did not match any variant of untagged enum TableMetadataEnum"
+            "missing field `partition-specs`"
         )
     }
 
@@ -3719,7 +3744,7 @@ mod tests {
 
         assert_eq!(
             desered.unwrap_err().to_string(),
-            "data did not match any variant of untagged enum TableMetadataEnum"
+            "missing field `last-partition-id`"
         )
     }
 
@@ -3731,10 +3756,7 @@ mod tests {
 
         let desered: Result<TableMetadata, serde_json::Error> = serde_json::from_str(&metadata);
 
-        assert_eq!(
-            desered.unwrap_err().to_string(),
-            "data did not match any variant of untagged enum TableMetadataEnum"
-        )
+        assert_eq!(desered.unwrap_err().to_string(), "missing field `schemas`")
     }
 
     #[test]
@@ -3747,8 +3769,26 @@ mod tests {
 
         assert_eq!(
             desered.unwrap_err().to_string(),
-            "data did not match any variant of untagged enum TableMetadataEnum"
+            "missing field `next-row-id`"
         )
+    }
+
+    #[test]
+    fn test_table_metadata_unsupported_version() {
+        let metadata =
+            fs::read_to_string("testdata/table_metadata/TableMetadataV2Valid.json").unwrap();
+        for (version, message) in [
+            ("4", "Unsupported table format version: 4"),
+            ("\"2\"", "Unsupported table format version: \"2\""),
+        ] {
+            let metadata = metadata.replacen(
+                "\"format-version\": 2",
+                &format!("\"format-version\": {version}"),
+                1,
+            );
+            let desered: Result<TableMetadata, serde_json::Error> = serde_json::from_str(&metadata);
+            assert_eq!(desered.unwrap_err().to_string(), message);
+        }
     }
 
     #[test]

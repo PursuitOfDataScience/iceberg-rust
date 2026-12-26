@@ -323,8 +323,7 @@ impl Serialize for Type {
 impl<'de> Deserialize<'de> for Type {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where D: Deserializer<'de> {
-        let type_serde = _serde::SerdeType::deserialize(deserializer)?;
-        let r#type = Type::from(type_serde);
+        let r#type = _serde::deserialize_type(deserializer)?;
         match &r#type {
             Type::List(list) => list.element_field.check_unknown_is_optional(),
             Type::Map(map) => map
@@ -620,8 +619,7 @@ impl fmt::Display for StructType {
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize, Eq, Clone)]
-#[serde(try_from = "SerdeNestedField")]
+#[derive(Debug, PartialEq, Eq, Clone)]
 /// A struct is a tuple of typed values. Each field in the tuple is named and has an integer id that is unique in the table schema.
 /// Each field can be either optional or required, meaning that values can (or cannot) be null. Fields may be any type.
 /// Fields may have an optional comment or doc string. Fields can have default values.
@@ -656,6 +654,18 @@ struct SerdeNestedField {
     pub initial_default: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_default: Option<JsonValue>,
+}
+
+impl<'de> Deserialize<'de> for NestedField {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        let field = JsonValue::deserialize(deserializer)?;
+        let name = field.get("name").cloned().unwrap_or_default();
+        serde_json::from_value::<SerdeNestedField>(field)
+            .map_err(|e| e.to_string())
+            .and_then(|field| NestedField::try_from(field).map_err(|e| e.to_string()))
+            .map_err(|e| D::Error::custom(format!("Cannot read the field {name}: {e}")))
+    }
 }
 
 impl TryFrom<SerdeNestedField> for NestedField {
@@ -847,7 +857,9 @@ impl ListType {
 pub(super) mod _serde {
     use std::borrow::Cow;
 
-    use serde_derive::{Deserialize, Serialize};
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize};
+    use serde_json::Value as JsonValue;
 
     use crate::spec::datatypes::Type::Map;
     use crate::spec::datatypes::{
@@ -855,8 +867,81 @@ pub(super) mod _serde {
         VariantType,
     };
 
-    /// List type for serialization and deserialization
-    #[derive(Serialize, Deserialize)]
+    /// The types that hold others, by the name that each has in JSON.
+    #[derive(Deserialize)]
+    #[serde(
+        tag = "type",
+        rename_all = "lowercase",
+        rename_all_fields = "kebab-case"
+    )]
+    enum SerdeNestedType {
+        List {
+            element_id: i32,
+            element_required: bool,
+            element: Type,
+        },
+        Struct {
+            fields: Vec<NestedFieldRef>,
+        },
+        Map {
+            key_id: i32,
+            key: Type,
+            value_id: i32,
+            value_required: bool,
+            value: Type,
+        },
+    }
+
+    /// Reads a type by its name, so that an error names the type that is not known. Trying one
+    /// shape after the other can only say that none fits.
+    pub(super) fn deserialize_type<'de, D>(deserializer: D) -> Result<Type, D::Error>
+    where D: Deserializer<'de> {
+        let value = JsonValue::deserialize(deserializer)?;
+        let unknown = |name: &JsonValue| D::Error::custom(format!("Unknown type {name}"));
+        if value == "variant" {
+            return Ok(Type::Variant(VariantType));
+        }
+        if value.is_string() {
+            // The trait's, because the derived one does not know a type with parameters.
+            return <PrimitiveType as Deserialize>::deserialize(&value)
+                .map(Type::Primitive)
+                .map_err(|err| match err.to_string() {
+                    said if said.starts_with("unknown variant") => unknown(&value),
+                    said => D::Error::custom(said),
+                });
+        }
+        let name = value
+            .get("type")
+            .ok_or_else(|| D::Error::missing_field("type"))?;
+        if !matches!(name.as_str(), Some("list" | "struct" | "map")) {
+            return Err(unknown(name));
+        }
+        let nested = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(match nested {
+            SerdeNestedType::List {
+                element_id,
+                element_required,
+                element,
+            } => Type::List(ListType {
+                element_field: NestedField::list_element(element_id, element, element_required)
+                    .into(),
+            }),
+            SerdeNestedType::Struct { fields } => Type::Struct(StructType::new(fields)),
+            SerdeNestedType::Map {
+                key_id,
+                key,
+                value_id,
+                value_required,
+                value,
+            } => Map(MapType {
+                key_field: NestedField::map_key_element(key_id, key).into(),
+                value_field: NestedField::map_value_element(value_id, value, value_required).into(),
+            }),
+        })
+    }
+
+    /// List type for serialization
+    #[derive(Serialize)]
     #[serde(untagged)]
     pub(super) enum SerdeType<'a> {
         #[serde(rename_all = "kebab-case")]
@@ -881,47 +966,6 @@ pub(super) mod _serde {
         },
         Primitive(PrimitiveType),
         Variant(VariantType),
-    }
-
-    impl From<SerdeType<'_>> for Type {
-        fn from(value: SerdeType) -> Self {
-            match value {
-                SerdeType::List {
-                    r#type: _,
-                    element_id,
-                    element_required,
-                    element,
-                } => Self::List(ListType {
-                    element_field: NestedField::list_element(
-                        element_id,
-                        element.into_owned(),
-                        element_required,
-                    )
-                    .into(),
-                }),
-                SerdeType::Map {
-                    r#type: _,
-                    key_id,
-                    key,
-                    value_id,
-                    value_required,
-                    value,
-                } => Map(MapType {
-                    key_field: NestedField::map_key_element(key_id, key.into_owned()).into(),
-                    value_field: NestedField::map_value_element(
-                        value_id,
-                        value.into_owned(),
-                        value_required,
-                    )
-                    .into(),
-                }),
-                SerdeType::Struct { r#type: _, fields } => {
-                    Self::Struct(StructType::new(fields.into_owned()))
-                }
-                SerdeType::Primitive(p) => Self::Primitive(p),
-                SerdeType::Variant(v) => Self::Variant(v),
-            }
-        }
     }
 
     impl<'a> From<&'a Type> for SerdeType<'a> {
@@ -1057,6 +1101,33 @@ mod tests {
         let raw_json_value = serde_json::from_str::<serde_json::Value>(json).unwrap();
 
         assert_eq!(parsed_json_value, raw_json_value);
+    }
+
+    #[test]
+    fn an_unknown_type_is_named_with_its_field() {
+        let field = |r#type: &str| {
+            let json = format!(r#"{{"id": 1, "name": "x", "required": false, "type": {type}}}"#);
+            serde_json::from_str::<NestedField>(&json)
+                .unwrap_err()
+                .to_string()
+        };
+        let list = r#"{"type": "list", "element-id": 2, "element-required": true, "element": "#;
+        for (r#type, message) in [
+            (r#""color""#.to_string(), r#"Unknown type "color""#),
+            (r#"{"type": "set"}"#.to_string(), r#"Unknown type "set""#),
+            (format!(r#"{list}"color"}}"#), r#"Unknown type "color""#),
+            (
+                r#"{"type": "list"}"#.to_string(),
+                "missing field `element-id`",
+            ),
+            (r#""decimal(50, 2)""#.to_string(), "larger than 38"),
+        ] {
+            let said = field(&r#type);
+            assert!(
+                said.starts_with(r#"Cannot read the field "x": "#) && said.contains(message),
+                "{said}"
+            );
+        }
     }
 
     #[test]

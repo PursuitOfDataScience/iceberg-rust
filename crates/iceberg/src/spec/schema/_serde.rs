@@ -30,12 +30,21 @@ use super::{DEFAULT_SCHEMA_ID, Schema, SchemaId};
 use crate::spec::StructType;
 use crate::{Error, Result};
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 /// Enum for Schema serialization/deserializaion
 pub(super) enum SchemaEnum {
     V2(SchemaV2),
     V1(SchemaV1),
+}
+
+/// As the first version, which accepts a schema of the second as well: only the id is optional.
+/// Trying both would lose what is wrong with a schema that neither can read.
+impl<'de> Deserialize<'de> for SchemaEnum {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        SchemaV1::deserialize(deserializer).map(SchemaEnum::V1)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
