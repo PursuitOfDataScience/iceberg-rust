@@ -1067,8 +1067,9 @@ impl RecordBatchTransformer {
 
     /// Compares the source and target schemas to decide how much work the
     /// transform must do. The checks are applied in this order:
-    ///  1. If the schemas have different numbers of fields, they are
-    ///     `Different`: we must rebuild both the schema AND the columns.
+    ///  1. If the schemas have different numbers of fields, or any position
+    ///     holds a different field id, they are `Different`: we must rebuild
+    ///     both the schema AND the columns.
     ///  2. If every field matches positionally in name, data type, and
     ///     nullability, they are `Equivalent`: the original RecordBatch can be
     ///     passed through unmodified.
@@ -1094,6 +1095,13 @@ impl RecordBatchTransformer {
         };
 
         let positional = || source_schema.fields().iter().zip(target_schema.fields());
+
+        // The field id identifies a column. After renames, names and types can line
+        // up positionally with those of another column.
+        let id = |f: &FieldRef| f.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
+        if positional().any(|(s, t)| matches!((id(s), id(t)), (Some(a), Some(b)) if a != b)) {
+            return SchemaComparison::Different;
+        }
 
         // Field-by-field identical: nothing to do.
         if positional().all(|(s, t)| field_eq(s, t)) {
@@ -4071,6 +4079,49 @@ mod test {
 
         assert_eq!(id_col.len(), 3);
         assert_eq!(id_col.values(), &[100, 200, 300]);
+    }
+
+    /// Columns 1 and 2 swapped names after the file was written, so each name lines up with
+    /// the other column's data. Both projection orders have to follow the field ids.
+    #[test]
+    fn swapped_names_of_identical_type_follow_the_field_id() {
+        let snapshot_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(1, "b", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let parquet_schema = Arc::new(ArrowSchema::new(vec![
+            field_with_id("a", DataType::Int64, true, 1),
+            field_with_id("b", DataType::Int64, true, 2),
+        ]));
+
+        for projected in [[1, 2], [2, 1]] {
+            let batch = RecordBatch::try_new(Arc::clone(&parquet_schema), vec![
+                Arc::new(Int64Array::from(vec![10, 11])),
+                Arc::new(Int64Array::from(vec![20, 21])),
+            ])
+            .unwrap();
+            let mut transformer =
+                RecordBatchTransformerBuilder::new(snapshot_schema.clone(), &projected).build();
+
+            let result = transformer.process_record_batch(batch).unwrap();
+
+            for (index, field_id) in projected.into_iter().enumerate() {
+                let (name, values) = match field_id {
+                    1 => ("b", [10, 11]),
+                    _ => ("a", [20, 21]),
+                };
+                assert_eq!(result.schema().field(index).name(), name);
+                let column = result.column(index);
+                let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(column.values(), &values);
+            }
+        }
     }
 
     #[test]
