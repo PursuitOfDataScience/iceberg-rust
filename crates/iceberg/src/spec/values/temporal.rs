@@ -165,11 +165,6 @@ pub(crate) mod timestamp {
         DateTime::from_timestamp_micros(micros).map(|dt| dt.naive_utc())
     }
 
-    pub(crate) fn microseconds_to_datetime(micros: i64) -> NaiveDateTime {
-        try_microseconds_to_datetime(micros)
-            .expect("timestamp outside chrono's representable range")
-    }
-
     pub(crate) fn nanoseconds_to_datetime(nanos: i64) -> NaiveDateTime {
         DateTime::from_timestamp_nanos(nanos).naive_utc()
     }
@@ -215,11 +210,6 @@ pub(crate) mod timestamptz {
 
     pub(crate) fn try_microseconds_to_datetimetz(micros: i64) -> Option<DateTime<Utc>> {
         DateTime::from_timestamp_micros(micros)
-    }
-
-    pub(crate) fn microseconds_to_datetimetz(micros: i64) -> DateTime<Utc> {
-        try_microseconds_to_datetimetz(micros)
-            .expect("timestamp outside chrono's representable range")
     }
 
     pub(crate) fn nanoseconds_to_datetimetz(nanos: i64) -> DateTime<Utc> {

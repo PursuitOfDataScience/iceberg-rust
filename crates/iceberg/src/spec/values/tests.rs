@@ -470,7 +470,8 @@ fn iso_strings_match_chrono_inside_its_range() {
     {
         assert_eq!(
             timestamp::microseconds_to_iso_string(micros),
-            timestamp::microseconds_to_datetime(micros)
+            timestamp::try_microseconds_to_datetime(micros)
+                .unwrap()
                 .format("%Y-%m-%dT%H:%M:%S%.f")
                 .to_string()
         );
