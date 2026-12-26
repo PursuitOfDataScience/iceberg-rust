@@ -85,6 +85,13 @@ impl LocalFsStorage {
         } else {
             path.to_string()
         };
+        // file:///C:/path -> C:/path
+        if cfg!(windows)
+            && let [b'/', drive, b':', ..] = path.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return PathBuf::from(&path[1..]);
+        }
         PathBuf::from(path)
     }
 }
@@ -333,6 +340,12 @@ mod tests {
             LocalFsStorage::normalize_path("file:///path/to/file"),
             PathBuf::from("/path/to/file")
         );
+
+        // Test a drive letter, which is a path of Windows only
+        let drive = if cfg!(windows) { "C:/dir" } else { "/C:/dir" };
+        for uri in ["file:///C:/dir", "file:/C:/dir", "file://C:/dir"] {
+            assert_eq!(LocalFsStorage::normalize_path(uri), PathBuf::from(drive));
+        }
 
         // Test file:// prefix (without leading slash in path)
         assert_eq!(
