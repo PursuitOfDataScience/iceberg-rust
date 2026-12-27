@@ -290,6 +290,41 @@ impl FileScanTask {
         self
     }
 
+    /// Splits this task at the row groups of its file, into tasks that read at least
+    /// `min_length` bytes of it each, in the order of the file.
+    ///
+    /// Together they read the rows that this one does. It stays whole if the table's metadata
+    /// do not say where the row groups start, or if it is a part of a file already.
+    pub fn split(self, min_length: u64) -> Vec<FileScanTask> {
+        let whole = self.start == 0 && self.length == self.file_size_in_bytes;
+        let Some(offsets) = self.split_offsets.as_deref().filter(|_| whole) else {
+            return vec![self];
+        };
+        // A row group belongs to the task whose range has its middle, so the first range
+        // starts where the file does.
+        let mut starts = vec![0];
+        for &offset in offsets.iter().skip(1) {
+            let last = starts[starts.len() - 1];
+            if offset - last >= min_length && self.length - offset >= min_length {
+                starts.push(offset);
+            }
+        }
+        if starts.len() == 1 {
+            return vec![self];
+        }
+        let ends = starts.iter().copied().skip(1).chain([self.length]);
+        starts
+            .iter()
+            .zip(ends)
+            .map(|(&start, end)| FileScanTask {
+                start,
+                length: end - start,
+                record_count: None,
+                ..self.clone()
+            })
+            .collect()
+    }
+
     /// Returns this task with the row predicate that other tasks have, too.
     pub(crate) fn with_shared_predicate(mut self, predicate: Option<Arc<BoundPredicate>>) -> Self {
         self.predicate = predicate;
@@ -1428,6 +1463,33 @@ mod tests {
                 "FileScanTask split offsets for data_file_path must be non-empty, strictly ascending, and below the file size 100, got [4, 100]"
             )
         );
+    }
+
+    #[test]
+    fn test_a_file_scan_task_is_split_at_row_groups() {
+        let split = |offsets: Option<Vec<u64>>, min_length: u64| -> Vec<(u64, u64)> {
+            let task = build_file_scan_task_with_split_offsets(offsets).unwrap();
+            let parts = task.split(min_length);
+            parts.iter().map(|t| (t.start(), t.length())).collect()
+        };
+        let row_groups = || Some(vec![4, 30, 50, 90]);
+        assert_eq!(split(row_groups(), 0), [
+            (0, 30),
+            (30, 20),
+            (50, 40),
+            (90, 10)
+        ]);
+        assert_eq!(split(row_groups(), 20), [(0, 30), (30, 20), (50, 50)]);
+        assert_eq!(split(row_groups(), 40), [(0, 50), (50, 50)]);
+        assert_eq!(split(row_groups(), 60), [(0, 100)]);
+        assert_eq!(split(None, 0), [(0, 100)]);
+
+        // How many rows a part has is not known, and a part is not split again.
+        let mut task = build_file_scan_task_with_split_offsets(row_groups()).unwrap();
+        task.record_count = Some(9);
+        let part = task.split(0).swap_remove(1);
+        assert_eq!(part.record_count(), None);
+        assert_eq!(part.split(0).len(), 1);
     }
 
     #[test]
