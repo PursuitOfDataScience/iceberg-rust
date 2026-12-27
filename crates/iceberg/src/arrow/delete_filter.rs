@@ -152,11 +152,21 @@ impl DeleteFilter {
     }
 
     /// Retrieve a delete vector for the data file associated with a given file scan task
+    ///
+    /// The vectors are kept by the path of the data file, and a table can have one file twice,
+    /// for example when it was added again after rows of it were deleted. The deletes are older
+    /// than the second one and not for it, so a task without positional deletes gets none, even
+    /// if another task for the same path has loaded some.
     pub(crate) fn get_delete_vector(
         &self,
         file_scan_task: &FileScanTask,
     ) -> Option<Arc<Mutex<DeleteVector>>> {
-        self.get_delete_vector_for_path(file_scan_task.data_file_path())
+        file_scan_task
+            .deletes()
+            .iter()
+            .any(|delete| delete.file_type() == DataContentType::PositionDeletes)
+            .then(|| self.get_delete_vector_for_path(file_scan_task.data_file_path()))
+            .flatten()
     }
 
     /// Retrieve a delete vector for a data file
@@ -609,6 +619,42 @@ pub(crate) mod tests {
             .get_delete_vector(&file_scan_tasks[1])
             .unwrap();
         assert_eq!(result.lock().unwrap().len(), 8); // no pos dels for file 3
+    }
+
+    // A table that has one data file twice, where only the older entry has deleted rows.
+    #[tokio::test]
+    async fn test_deletes_of_one_entry_are_not_for_another_of_the_same_file() {
+        let tmp_dir = TempDir::new().unwrap();
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        let task = setup(tmp_dir.path()).swap_remove(0);
+        let path = task.data_file_path().to_string();
+        let again = |deletes| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(0)
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(task.schema_ref())
+                .with_project_field_ids(vec![])
+                .with_deletes(deletes)
+                .with_case_sensitive(false)
+                .build()
+                .unwrap()
+        };
+
+        let filter = loader
+            .load_deletes(task.deletes(), task.schema_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(filter.get_delete_vector(&task).is_some());
+        assert!(filter.get_delete_vector(&again(vec![])).is_none());
+        assert!(
+            filter
+                .get_delete_vector(&again(vec![eq_delete_file("eq-del.parquet")]))
+                .is_none()
+        );
     }
 
     pub(crate) fn setup(table_location: &Path) -> Vec<FileScanTask> {
