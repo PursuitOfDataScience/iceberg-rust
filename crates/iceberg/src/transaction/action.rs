@@ -20,6 +20,7 @@ use std::mem::take;
 use as_any::AsAny;
 use async_trait::async_trait;
 
+use crate::spec::MAIN_BRANCH;
 use crate::table::Table;
 use crate::transaction::Transaction;
 use crate::{Result, TableRequirement, TableUpdate};
@@ -236,6 +237,25 @@ impl ActionCommit {
     /// Consumes and returns the list of table requirements.
     pub fn take_requirements(&mut self) -> Vec<TableRequirement> {
         take(&mut self.requirements)
+    }
+
+    /// Makes what was derived for `main` a commit to `branch`.
+    pub(crate) fn for_branch(mut self, branch: &str) -> Self {
+        for update in &mut self.updates {
+            if let TableUpdate::SetSnapshotRef { ref_name, .. } = update
+                && ref_name == MAIN_BRANCH
+            {
+                *ref_name = branch.to_string();
+            }
+        }
+        for requirement in &mut self.requirements {
+            if let TableRequirement::RefSnapshotIdMatch { r#ref, .. } = requirement
+                && r#ref == MAIN_BRANCH
+            {
+                *r#ref = branch.to_string();
+            }
+        }
+        self
     }
 }
 

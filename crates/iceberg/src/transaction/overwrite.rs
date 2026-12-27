@@ -21,11 +21,11 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::{DataContentType, DataFile, Operation};
+use crate::spec::{DataContentType, DataFile, MAIN_BRANCH, Operation};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
-use crate::transaction::snapshot::validate_files_not_live;
+use crate::transaction::snapshot::{on_branch, validate_files_not_live};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
@@ -41,6 +41,7 @@ pub struct OverwriteAction {
     added_data_files: Vec<DataFile>,
     added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
+    branch: String,
 }
 
 impl OverwriteAction {
@@ -52,7 +53,14 @@ impl OverwriteAction {
             added_data_files: vec![],
             added_paths: HashSet::new(),
             deleted_data_files: vec![],
+            branch: MAIN_BRANCH.to_string(),
         }
+    }
+
+    /// Commit to this branch instead of `main`. The commit fails if the table has no such branch.
+    pub fn to_branch(mut self, branch: impl Into<String>) -> Self {
+        self.branch = branch.into();
+        self
     }
 
     /// Set whether to reject added paths already live in the table (enabled by default).
@@ -166,10 +174,11 @@ impl TransactionAction for OverwriteAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
+        let table = on_branch(table, &self.branch)?;
         if self.check_duplicate {
-            validate_files_not_live(table, &self.added_data_files).await?;
+            validate_files_not_live(&table, &self.added_data_files).await?;
         }
-        state.apply(table).await
+        Ok(state.apply(&table).await?.for_branch(&self.branch))
     }
 
     async fn cleanup(self, state: MergingSnapshotProducer, table: &Table, status: CommitStatus) {
@@ -181,14 +190,15 @@ impl TransactionAction for OverwriteAction {
 mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFile, ManifestContentType, ManifestList, ManifestStatus, Operation,
+        DataContentType, DataFile, MAIN_BRANCH, ManifestContentType, ManifestList, ManifestStatus,
+        Operation, SnapshotReference, SnapshotRetention,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
     use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table_in_catalog};
-    use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, ErrorKind};
+    use crate::transaction::{ActionCommit, ApplyTransactionAction, CustomAction, Transaction};
+    use crate::{Catalog, ErrorKind, TableRequirement, TableUpdate};
 
     async fn current_manifest_entries(table: &Table) -> Vec<(ManifestStatus, String)> {
         let snapshot = table.metadata().current_snapshot().unwrap();
@@ -390,5 +400,90 @@ mod tests {
         let preserved =
             delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
         assert_eq!(preserved, original);
+    }
+
+    #[tokio::test]
+    async fn test_commits_to_a_branch_leave_main_alone() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let file_a = data_file(&table, "test/a.parquet", 1);
+        let table = append(&catalog, &table, vec![file_a.clone()]).await;
+        let first = table.metadata().current_snapshot_id().unwrap();
+        let retention = SnapshotRetention::branch(Some(3), None, Some(86_400_000));
+        let refs = [
+            ("audit", retention.clone()),
+            ("v1", SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }),
+        ];
+        let set_refs = CustomAction::new(move |_| {
+            let updates = refs.iter().map(|(name, retention)| {
+                let reference = SnapshotReference::new(first, retention.clone());
+                TableUpdate::SetSnapshotRef {
+                    ref_name: name.to_string(),
+                    reference,
+                }
+            });
+            Ok(ActionCommit::new(updates.collect(), vec![]))
+        });
+        let tx = set_refs.apply(Transaction::new(&table)).unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+
+        // Main moves on, so that the branch has a head of its own.
+        let file_b = data_file(&table, "test/b.parquet", 1);
+        let table = append(&catalog, &table, vec![file_b.clone()]).await;
+        let main = table.metadata().current_snapshot_id();
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .fast_append()
+            .to_branch("audit")
+            .add_data_files(vec![data_file(&table, "test/c.parquet", 1)]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        let metadata = table.metadata();
+        assert_eq!(metadata.current_snapshot_id(), main);
+        assert_eq!(metadata.refs[MAIN_BRANCH].snapshot_id, main.unwrap());
+        assert_eq!(metadata.refs["audit"].retention, retention);
+        let appended = metadata.snapshot_for_ref("audit").unwrap().clone();
+        assert_eq!(appended.parent_snapshot_id(), Some(first));
+        let summary = &appended.summary().additional_properties;
+        assert_eq!(summary["total-data-files"], "2");
+
+        // The branch has no b.parquet, and main has no c.parquet.
+        let missing = Transaction::new(&table)
+            .overwrite()
+            .to_branch("audit")
+            .delete_data_files([file_b]);
+        assert!(commit_with_fresh_state(missing, &table).await.is_err());
+        let action = Transaction::new(&table)
+            .overwrite()
+            .to_branch("audit")
+            .delete_data_files([file_a]);
+        let mut commit = commit_with_fresh_state(action, &table).await.unwrap();
+        assert!(
+            commit
+                .take_requirements()
+                .contains(&TableRequirement::RefSnapshotIdMatch {
+                    r#ref: "audit".to_string(),
+                    snapshot_id: Some(appended.snapshot_id()),
+                })
+        );
+        let table = Transaction::update_table_metadata(table, &commit.take_updates()).unwrap();
+        let metadata = table.metadata();
+        assert_eq!(metadata.current_snapshot_id(), main);
+        let deleted = metadata.snapshot_for_ref("audit").unwrap();
+        assert_eq!(deleted.parent_snapshot_id(), Some(appended.snapshot_id()));
+        let summary = &deleted.summary().additional_properties;
+        assert_eq!(summary["total-data-files"], "1");
+
+        for (name, words) in [("v1", "it is a tag"), ("other", "no such branch")] {
+            let action = Transaction::new(&table)
+                .fast_append()
+                .to_branch(name)
+                .add_data_files(vec![data_file(&table, "test/d.parquet", 1)]);
+            let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert!(err.message().contains(words), "{err}");
+        }
     }
 }

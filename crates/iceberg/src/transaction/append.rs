@@ -21,11 +21,11 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
-use crate::spec::{DataContentType, DataFile};
+use crate::spec::{DataContentType, DataFile, MAIN_BRANCH};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::simple::{AppendIntent, SimpleSnapshotProducer};
-use crate::transaction::snapshot::validate_files_not_live;
+use crate::transaction::snapshot::{on_branch, validate_files_not_live};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
@@ -40,6 +40,7 @@ pub struct FastAppendAction {
     added_data_files: Vec<DataFile>,
     /// Paths already in `added_data_files`.
     added_paths: HashSet<String>,
+    branch: String,
 }
 
 impl FastAppendAction {
@@ -50,7 +51,14 @@ impl FastAppendAction {
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
             added_paths: HashSet::new(),
+            branch: MAIN_BRANCH.to_string(),
         }
+    }
+
+    /// Commit to this branch instead of `main`. The commit fails if the table has no such branch.
+    pub fn to_branch(mut self, branch: impl Into<String>) -> Self {
+        self.branch = branch.into();
+        self
     }
 
     /// Set whether to check duplicate files
@@ -134,10 +142,11 @@ impl TransactionAction for FastAppendAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
+        let table = on_branch(table, &self.branch)?;
         if self.check_duplicate {
-            validate_files_not_live(table, &self.added_data_files).await?;
+            validate_files_not_live(&table, &self.added_data_files).await?;
         }
-        state.apply(table).await
+        Ok(state.apply(&table).await?.for_branch(&self.branch))
     }
 
     async fn cleanup(self, state: SimpleSnapshotProducer, table: &Table, status: CommitStatus) {

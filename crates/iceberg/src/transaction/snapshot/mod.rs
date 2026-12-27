@@ -64,6 +64,26 @@ pub(crate) fn generate_snapshot_id(table: &Table) -> i64 {
     }
 }
 
+/// Returns `table` as a commit to `branch` sees it: with the head of that branch as its current
+/// snapshot, and with that branch as its `main`.
+///
+/// What a producer derives from it holds for the branch once [`ActionCommit::for_branch`] has put
+/// the name of the branch into it.
+pub(crate) fn on_branch(table: &Table, branch: &str) -> Result<Table> {
+    if branch == MAIN_BRANCH {
+        return Ok(table.clone());
+    }
+    let mut metadata = table.metadata().clone();
+    let head = match metadata.refs.get(branch) {
+        Some(reference) if reference.is_branch() => reference.clone(),
+        Some(_) => return Err(invalid_data!("Cannot commit to {branch}: it is a tag")),
+        None => return Err(invalid_data!("Cannot commit to {branch}: no such branch")),
+    };
+    metadata.current_snapshot_id = Some(head.snapshot_id);
+    metadata.refs.insert(MAIN_BRANCH.to_string(), head);
+    table.clone().into_builder().metadata(metadata).build()
+}
+
 /// Returns the metadata path for a producer-owned manifest.
 ///
 /// `counter` must be unique per `commit_uuid` for the lifetime of the producer,
