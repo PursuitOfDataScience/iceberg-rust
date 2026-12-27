@@ -35,10 +35,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::invalid_data;
 use crate::io::{
-    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
+    FileMetadata, FileRead, FileWrite, InputFile, ListEntry, OutputFile, Storage, StorageConfig,
     StorageFactory,
 };
 use crate::{Error, ErrorKind, Result};
+
+/// Lists the files under `dir`, each as `prefix` and its path from there.
+///
+/// Only regular files are listed: a link may lead to a directory that somebody keeps elsewhere.
+/// A file that goes while the directory is read is passed over, and so is one whose name is not
+/// text, which cannot be a location.
+fn list_dir(dir: &std::path::Path, prefix: &str, out: &mut Vec<ListEntry>) -> std::io::Result<()> {
+    let is_gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let entries = match fs::read_dir(dir) {
+        Err(e) if is_gone(&e) => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let metadata = match entry.metadata() {
+            Err(e) if is_gone(&e) => continue,
+            metadata => metadata?,
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if metadata.is_dir() {
+            list_dir(&entry.path(), &format!("{prefix}{name}/"), out)?;
+        } else if metadata.is_file() {
+            out.push(ListEntry {
+                path: format!("{prefix}{name}"),
+                size: metadata.len(),
+                last_modified_ms: metadata
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Local filesystem storage implementation.
 ///
@@ -195,6 +231,23 @@ impl Storage for LocalFsStorage {
             })?;
         }
         Ok(())
+    }
+
+    async fn list_prefix(&self, path: &str) -> Result<Vec<ListEntry>> {
+        let root = Self::normalize_path(path);
+        let mut files = Vec::new();
+        if !root.is_dir() {
+            return Ok(files);
+        }
+        // Each path starts as the caller has it.
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        list_dir(&root, &prefix, &mut files).map_err(|e| {
+            Error::new(
+                ErrorKind::Unexpected,
+                format!("Failed to list directory {}: {}", root.display(), e),
+            )
+        })?;
+        Ok(files)
     }
 
     async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> Result<()> {
@@ -600,5 +653,95 @@ mod tests {
         // Delete with empty stream should succeed
         let path_stream = stream::iter(Vec::<String>::new()).boxed();
         storage.delete_stream(path_stream).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_list_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_str().unwrap().to_string();
+        let storage = LocalFsStorage::new();
+        storage
+            .write(
+                &format!("{root}/t/data/a.parquet"),
+                Bytes::from_static(b"aa"),
+            )
+            .await
+            .unwrap();
+        storage
+            .write(
+                &format!("{root}/t/metadata/v1.json"),
+                Bytes::from_static(b"m"),
+            )
+            .await
+            .unwrap();
+        storage
+            .write(&format!("{root}/other.txt"), Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+
+        let mut entries = storage.list_prefix(&format!("{root}/t")).await.unwrap();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, format!("{root}/t/data/a.parquet"));
+        assert_eq!(entries[0].size, 2);
+        assert!(
+            entries[0].last_modified_ms.is_some(),
+            "local fs must report modification times"
+        );
+        // Listing a non-existent prefix is empty, not an error.
+        assert!(
+            storage
+                .list_prefix(&format!("{root}/missing"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_prefix_is_directory_style() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_str().unwrap().to_string();
+        let storage = LocalFsStorage::new();
+        let file = format!("{root}/t/data/a.parquet");
+        storage
+            .write(&file, Bytes::from_static(b"aa"))
+            .await
+            .unwrap();
+
+        // A trailing-slash prefix is equivalent to the non-slash form.
+        let entries = storage.list_prefix(&format!("{root}/t/")).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, format!("{root}/t/data/a.parquet"));
+
+        // A path naming an existing FILE is not matched as a raw prefix.
+        assert!(storage.list_prefix(&file).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_list_prefix_does_not_follow_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_str().unwrap().to_string();
+        let storage = LocalFsStorage::new();
+        for file in ["elsewhere/a.parquet", "t/data/b.parquet"] {
+            storage
+                .write(&format!("{root}/{file}"), Bytes::from_static(b"aa"))
+                .await
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(format!("{root}/elsewhere"), format!("{root}/t/more")).unwrap();
+        std::os::unix::fs::symlink(
+            format!("{root}/elsewhere/a.parquet"),
+            format!("{root}/t/data/c.parquet"),
+        )
+        .unwrap();
+
+        let entries = storage
+            .list_prefix(&format!("file://{root}/t"))
+            .await
+            .unwrap();
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, [format!("file://{root}/t/data/b.parquet")]);
     }
 }

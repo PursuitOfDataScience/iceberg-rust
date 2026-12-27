@@ -27,7 +27,7 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use iceberg::Result;
 use iceberg::io::{
-    FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
+    FileMetadata, FileRead, FileWrite, InputFile, ListEntry, OutputFile, Storage, StorageConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +149,11 @@ impl Storage for PrefixedStorage {
         // Route as a directory, so an `s3://b/t/` prefix covers `s3://b/t`.
         let dir = format!("{}/", path.strip_suffix('/').unwrap_or(path));
         self.storage_for(&dir).delete_prefix(path).await
+    }
+
+    async fn list_prefix(&self, path: &str) -> Result<Vec<ListEntry>> {
+        let dir = format!("{}/", path.strip_suffix('/').unwrap_or(path));
+        self.storage_for(&dir).list_prefix(path).await
     }
 
     async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> Result<()> {
