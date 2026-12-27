@@ -223,6 +223,7 @@ pub struct TableScanBuilder<'a> {
     column_stats_names: Option<Vec<String>>,
     snapshot_selection: Option<SnapshotSelection>,
     ref_name: Option<String>,
+    added_by: Option<Vec<i64>>,
     case_sensitive: bool,
     filter: Option<Predicate>,
     concurrency_limit_manifest_entries: usize,
@@ -240,6 +241,7 @@ impl<'a> TableScanBuilder<'a> {
             column_stats_names: None,
             snapshot_selection: None,
             ref_name: None,
+            added_by: None,
             case_sensitive: true,
             filter: None,
             concurrency_limit_manifest_entries: num_cpus,
@@ -373,6 +375,20 @@ impl<'a> TableScanBuilder<'a> {
         self
     }
 
+    /// Reads only the data files that these snapshots added, rather than every file of the
+    /// state the scan selects. That state still says which schema the rows have.
+    ///
+    /// What a snapshot added is taken from its own manifest list, so it does not matter whether
+    /// a later one has merged those manifests or rewritten those files. No delete file is
+    /// applied: the rows are the ones that were added, and where a later snapshot has deleted
+    /// some of them, that is for the caller to know.
+    ///
+    /// [`Self::build`] returns an error if the table does not have one of the snapshots.
+    pub fn added_by(mut self, snapshot_ids: impl IntoIterator<Item = i64>) -> Self {
+        self.added_by = Some(snapshot_ids.into_iter().collect());
+        self
+    }
+
     /// Sets manifest file and manifest entry concurrency for file planning.
     pub fn with_concurrency_limit(mut self, limit: usize) -> Self {
         self.concurrency_limit_manifest_files = limit;
@@ -408,6 +424,22 @@ impl<'a> TableScanBuilder<'a> {
     /// which this client cannot enforce yet.
     pub fn build(self) -> Result<TableScan> {
         check_read_restrictions(self.table.restricted_identifier(), "scan")?;
+
+        let added_by =
+            self.added_by
+                .map(|ids| {
+                    let ids: HashSet<i64> = ids.into_iter().collect();
+                    ids.into_iter()
+                        .map(|id| {
+                            let snapshot =
+                                self.table.metadata().snapshot_by_id(id).ok_or_else(|| {
+                                    invalid_data!("Snapshot with id {id} not found")
+                                })?;
+                            Ok((id, self.table.manifest_list_reader(snapshot)))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
 
         // Each selection carries whether to project the schema its snapshot was written with.
         let selected_snapshot = match (self.ref_name, self.snapshot_selection) {
@@ -508,6 +540,7 @@ impl<'a> TableScanBuilder<'a> {
 
         let plan_context = PlanContext {
             manifest_list_reader: self.table.manifest_list_reader(&snapshot),
+            added_by,
             snapshot,
             table_metadata: self.table.metadata_ref(),
             snapshot_schema: schema,
@@ -598,13 +631,15 @@ impl TableScan {
         let (delete_file_idx, delete_file_tx) =
             DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
 
-        let manifest_list = plan_context.get_manifest_list().await?;
+        let manifest_lists = plan_context
+            .get_manifest_lists(concurrency_limit_manifest_files)
+            .await?;
 
-        // get the [`ManifestFile`]s from the [`ManifestList`], filtering out any
+        // get the [`ManifestFile`]s from the [`ManifestList`]s, filtering out any
         // whose partitions cannot match this
         // scan's filter
         let manifest_file_contexts = plan_context.build_manifest_file_contexts(
-            manifest_list,
+            &manifest_lists,
             manifest_entry_data_ctx_tx,
             delete_file_idx.clone(),
             manifest_entry_delete_ctx_tx,

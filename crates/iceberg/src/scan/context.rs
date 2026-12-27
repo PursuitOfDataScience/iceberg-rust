@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::channel::mpsc::Sender;
-use futures::{SinkExt, TryFutureExt};
+use futures::{SinkExt, StreamExt, TryFutureExt, TryStreamExt};
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
@@ -30,8 +30,8 @@ use crate::scan::{
 };
 use crate::spec::{
     DataFile, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
-    ManifestListReader, ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef,
-    SnapshotRef, SortOrderRef, StructType, TableMetadataRef,
+    ManifestListReader, ManifestReader, ManifestStatus, NameMapping, PartitionSpecRef,
+    PrimitiveType, SchemaRef, SnapshotRef, SortOrderRef, StructType, TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -54,6 +54,8 @@ pub(crate) struct ManifestFileContext {
     unified_partition_type: Option<Arc<StructType>>,
     sort_orders: Arc<HashMap<i64, SortOrderRef>>,
     column_stats_columns: Option<ColumnStatsColumns>,
+    /// Whether only the files count that the snapshot added which wrote the manifest.
+    added_only: bool,
 }
 
 /// Wraps a [`ManifestEntryRef`] alongside the objects that are needed
@@ -116,6 +118,7 @@ impl ManifestFileContext {
             unified_partition_type,
             sort_orders,
             column_stats_columns,
+            added_only,
         } = self;
 
         let manifest = manifest_reader.read(&manifest_file).await?;
@@ -138,6 +141,12 @@ impl ManifestFileContext {
 
         for manifest_entry in manifest.entries() {
             if !manifest_entry.is_alive() {
+                continue;
+            }
+            if added_only
+                && (manifest_entry.status() != ManifestStatus::Added
+                    || manifest_entry.snapshot_id() != Some(manifest_file.added_snapshot_id))
+            {
                 continue;
             }
 
@@ -277,6 +286,8 @@ pub(crate) struct PlanContext {
     pub predicate: Option<Arc<Predicate>>,
     pub snapshot_bound_predicate: Option<Arc<BoundPredicate>>,
     pub manifest_list_reader: ManifestListReader,
+    /// The snapshots whose added files are all that is read, with the manifest list of each.
+    pub added_by: Option<Vec<(i64, ManifestListReader)>>,
     pub manifest_reader: Arc<ManifestReader>,
     pub field_ids: Arc<Vec<i32>>,
     pub name_mapping: Option<Arc<NameMapping>>,
@@ -300,8 +311,27 @@ pub(crate) struct PlanContext {
 }
 
 impl PlanContext {
+    #[cfg(test)]
     pub(crate) async fn get_manifest_list(&self) -> Result<Arc<ManifestList>> {
         self.manifest_list_reader.load().await
+    }
+
+    /// The manifest lists to read, each with the snapshot whose own manifests are wanted of it,
+    /// or without one if all are.
+    pub(crate) async fn get_manifest_lists(
+        &self,
+        concurrency_limit: usize,
+    ) -> Result<Vec<(Option<i64>, Arc<ManifestList>)>> {
+        let Some(added_by) = &self.added_by else {
+            return Ok(vec![(None, self.manifest_list_reader.load().await?)]);
+        };
+        futures::stream::iter(added_by)
+            .map(|(snapshot_id, reader)| async move {
+                Ok((Some(*snapshot_id), reader.load().await?))
+            })
+            .buffered(concurrency_limit.max(1))
+            .try_collect()
+            .await
     }
 
     /// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
@@ -329,12 +359,24 @@ impl PlanContext {
 
     pub(crate) fn build_manifest_file_contexts(
         &self,
-        manifest_list: Arc<ManifestList>,
+        manifest_lists: &[(Option<i64>, Arc<ManifestList>)],
         tx_data: Sender<ManifestEntryContext>,
         delete_file_idx: DeleteFileIndex,
         delete_file_tx: Sender<ManifestEntryContext>,
     ) -> Result<Box<impl Iterator<Item = Result<ManifestFileContext>> + 'static>> {
-        let mut manifest_files = manifest_list.entries().iter().collect::<Vec<_>>();
+        // A later snapshot lists the manifest as well, and so it is taken from one list only.
+        let mut manifest_files = manifest_lists
+            .iter()
+            .flat_map(|(added_by, manifest_list)| {
+                let wanted = move |manifest_file: &&ManifestFile| {
+                    added_by.is_none_or(|snapshot_id| {
+                        manifest_file.content == ManifestContentType::Data
+                            && manifest_file.added_snapshot_id == snapshot_id
+                    })
+                };
+                manifest_list.entries().iter().filter(wanted)
+            })
+            .collect::<Vec<_>>();
         // Sort manifest files to process delete manifests first.
         // This avoids a deadlock where the producer blocks on sending data manifest entries
         // (because the data channel is full) while the delete manifest consumer is waiting
@@ -435,6 +477,7 @@ impl PlanContext {
             unified_partition_type: self.unified_partition_type.clone(),
             sort_orders: self.sort_orders.clone(),
             column_stats_columns: self.column_stats_columns.clone(),
+            added_only: self.added_by.is_some(),
         }
     }
 }

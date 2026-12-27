@@ -241,6 +241,8 @@ impl TransactionAction for OverwriteAction {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
+
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, MAIN_BRANCH, ManifestContentType, ManifestList, ManifestStatus,
@@ -641,5 +643,103 @@ mod tests {
         let action = Transaction::new(&table).overwrite();
         let err = commit_with_fresh_state(action, &table).await.err().unwrap();
         assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    #[tokio::test]
+    async fn test_a_scan_of_what_snapshots_added() {
+        async fn planned(table: &Table, snapshot_ids: &[i64]) -> Vec<String> {
+            let scan = table.scan().added_by(snapshot_ids.to_vec()).build();
+            let files = scan.unwrap().plan_files().await.unwrap();
+            let mut paths: Vec<String> = files
+                .map_ok(|file| file.data_file_path().to_string())
+                .try_collect()
+                .await
+                .unwrap();
+            paths.sort();
+            paths
+        }
+        let current = |table: &Table| table.metadata().current_snapshot_id().unwrap();
+
+        let catalog = new_memory_catalog().await;
+        let mut table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let file = |table: &Table, name: &str| data_file(table, &format!("test/{name}.parquet"), 1);
+        let mut added = vec![];
+        for name in ["a", "b"] {
+            table = append(&catalog, &table, vec![file(&table, name)]).await;
+            added.push(current(&table));
+        }
+
+        // An append that merges the manifests lists what is there already as well.
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .with_manifest_min_merge_count(1)
+            .add_data_files(vec![file(&table, "c"), file(&table, "d")]);
+        table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        added.push(current(&table));
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        assert_eq!(snapshot.summary().operation, Operation::Append);
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        assert_eq!(list.entries().len(), 1);
+
+        // One that puts files together says nothing about rows that were added.
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .rows_stay_as_they_are()
+            .with_manifest_min_merge_count(1)
+            .add_data_files(vec![data_file(&table, "test/bc.parquet", 2)])
+            .delete_data_files(vec![file(&table, "b"), file(&table, "c")]);
+        table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        table = append(&catalog, &table, vec![file(&table, "e")]).await;
+        added.push(current(&table));
+
+        assert_eq!(planned(&table, &added[..1]).await, ["test/a.parquet"]);
+        assert_eq!(planned(&table, &added[1..3]).await, [
+            "test/b.parquet",
+            "test/c.parquet",
+            "test/d.parquet"
+        ]);
+        assert_eq!(planned(&table, &added[3..]).await, ["test/e.parquet"]);
+        assert_eq!(planned(&table, &added).await.len(), 5);
+        // Named twice, a snapshot still counts once, and none of them adds nothing.
+        assert_eq!(planned(&table, &[added[0], added[0]]).await.len(), 1);
+        assert!(planned(&table, &[]).await.is_empty());
+
+        let err = table.scan().added_by([1]).build().err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("Snapshot with id 1 not found"));
+    }
+
+    #[tokio::test]
+    async fn test_a_scan_of_what_snapshots_added_applies_no_delete_file() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/a.parquet", 1)]).await;
+        let first = table.metadata().current_snapshot_id().unwrap();
+        let deletes = DataFile {
+            content: DataContentType::PositionDeletes,
+            ..data_file(&table, "test/deletes.parquet", 1)
+        };
+        let mut producer = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Delete)
+                .added_delete_files(vec![deletes])
+                .build(),
+        );
+        let updates = producer.apply(&table).await.unwrap().take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+        let second = table.metadata().current_snapshot_id().unwrap();
+
+        for (scan, deletes) in [
+            (table.scan(), vec![1]),
+            (table.scan().added_by([first]), vec![0]),
+            (table.scan().added_by([first, second]), vec![0]),
+            (table.scan().added_by([second]), vec![]),
+        ] {
+            let files = scan.build().unwrap().plan_files().await.unwrap();
+            let files: Vec<_> = files.try_collect().await.unwrap();
+            let found: Vec<_> = files.iter().map(|file| file.deletes().len()).collect();
+            assert_eq!(found, deletes);
+        }
     }
 }
