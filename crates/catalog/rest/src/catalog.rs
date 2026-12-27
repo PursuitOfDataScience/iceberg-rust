@@ -1741,8 +1741,8 @@ mod tests {
     use super::*;
     use crate::auth::AuthSession;
     use crate::properties::{
-        REST_CATALOG_PROP_NAMESPACE_SEPARATOR, REST_CATALOG_PROP_PAGE_SIZE,
-        REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
+        REST_CATALOG_PROP_MAX_RETRIES, REST_CATALOG_PROP_NAMESPACE_SEPARATOR,
+        REST_CATALOG_PROP_PAGE_SIZE, REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
         REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, REST_CATALOG_PROP_WAREHOUSE,
     };
     use crate::request::HttpRequest;
@@ -7103,7 +7103,10 @@ mod tests {
         let error = RestCatalogBuilder::default()
             .load(
                 "test",
-                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.url())]),
+                HashMap::from([
+                    (REST_CATALOG_PROP_URI.to_string(), server.url()),
+                    (REST_CATALOG_PROP_MAX_RETRIES.to_string(), "0".to_string()),
+                ]),
             )
             .await
             .unwrap_err();

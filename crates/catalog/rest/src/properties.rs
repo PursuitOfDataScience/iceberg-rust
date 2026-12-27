@@ -73,12 +73,21 @@ pub const REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES: &str = "rest-table-cache.ma
 pub const REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS: &str =
     "rest-table-cache.expire-after-write-ms";
 
+/// How often a request is repeated while the server is busy (defaults to 5; 0 never
+/// repeats one).
+///
+/// Requests that change nothing are repeated after `408`, `429`, `502`, `503`, `504` and a
+/// connection that broke, all others only after `429`. The waits are those that the server
+/// asks for with `Retry-After`, or one second that doubles each time.
+pub const REST_CATALOG_PROP_MAX_RETRIES: &str = "rest.client.max-retries";
+
 /// URL-encoded separator joining namespace levels in request paths, usually
 /// advertised by the server.
 pub(crate) const REST_CATALOG_PROP_NAMESPACE_SEPARATOR: &str = "namespace-separator";
 
 const REST_CATALOG_PROP_HEADER_PREFIX: &str = "header.";
 
+const MAX_RETRIES_DEFAULT: u32 = 5;
 const TABLE_CACHE_MAX_ENTRIES_DEFAULT: u64 = 100;
 const TABLE_CACHE_EXPIRE_AFTER_WRITE_MS_DEFAULT: u64 = 5 * 60 * 1000;
 /// moka panics on a time-to-live beyond 1000 years.
@@ -117,6 +126,9 @@ pub(crate) struct RestCatalogProperties {
     /// Requested page size for namespace and table listings.
     #[property(key = REST_CATALOG_PROP_PAGE_SIZE, default = None, parse_with = parse_page_size, getter)]
     page_size: Option<u32>,
+    /// How often a request is repeated while the server is busy.
+    #[property(key = REST_CATALOG_PROP_MAX_RETRIES, default = MAX_RETRIES_DEFAULT, getter)]
+    max_retries: u32,
     /// Maximum number of cached tables.
     #[property(key = REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, default = TABLE_CACHE_MAX_ENTRIES_DEFAULT, getter)]
     table_cache_max_entries: u64,
@@ -168,6 +180,7 @@ impl Debug for RestCatalogProperties {
             .field("auth_type", &self.auth_type)
             .field("headers", &"[REDACTED]")
             .field("page_size", &self.page_size)
+            .field("max_retries", &self.max_retries)
             .field("table_cache_max_entries", &self.table_cache_max_entries)
             .field(
                 "table_cache_expire_after_write",
@@ -335,6 +348,7 @@ mod tests {
             ("header.x-custom", "value"),
             (REST_CATALOG_PROP_DISABLE_HEADER_REDACTION, "TRUE"),
             (REST_CATALOG_PROP_PAGE_SIZE, "25"),
+            (REST_CATALOG_PROP_MAX_RETRIES, "2"),
             (REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES, "10"),
             (REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "500"),
             (REST_CATALOG_PROP_NAMESPACE_SEPARATOR, "%2E"),
@@ -356,6 +370,7 @@ mod tests {
             headers: RestHeaders(headers),
             disable_header_redaction: true,
             page_size: Some(25),
+            max_retries: 2,
             table_cache_max_entries: 10,
             table_cache_expire_after_write: Duration::from_millis(500),
             namespace_separator: "%2E".to_string(),
@@ -377,6 +392,7 @@ mod tests {
             headers: RestHeaders(expected_default_headers()),
             disable_header_redaction: false,
             page_size: None,
+            max_retries: 5,
             table_cache_max_entries: 100,
             table_cache_expire_after_write: Duration::from_millis(300_000),
             namespace_separator: "%1F".to_string(),

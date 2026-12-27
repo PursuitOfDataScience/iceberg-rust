@@ -60,6 +60,11 @@
 //! Set a page size for namespace and table listings with
 //! [`REST_CATALOG_PROP_PAGE_SIZE`].
 //!
+//! # Busy servers
+//!
+//! A request that changes nothing is repeated while the server is busy, up to
+//! [`REST_CATALOG_PROP_MAX_RETRIES`] times.
+//!
 //! # Session catalog API
 //!
 //! ```rust, no_run

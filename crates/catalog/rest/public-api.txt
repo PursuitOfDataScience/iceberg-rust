@@ -402,6 +402,7 @@ pub const iceberg_catalog_rest::REST_CATALOG_PROP_AUDIENCE: &str
 pub const iceberg_catalog_rest::REST_CATALOG_PROP_AUTH_TYPE: &str
 pub const iceberg_catalog_rest::REST_CATALOG_PROP_CREDENTIAL: &str
 pub const iceberg_catalog_rest::REST_CATALOG_PROP_DISABLE_HEADER_REDACTION: &str
+pub const iceberg_catalog_rest::REST_CATALOG_PROP_MAX_RETRIES: &str
 pub const iceberg_catalog_rest::REST_CATALOG_PROP_OAUTH2_SERVER_URI: &str
 pub const iceberg_catalog_rest::REST_CATALOG_PROP_PAGE_SIZE: &str
 pub const iceberg_catalog_rest::REST_CATALOG_PROP_PREFIX: &str

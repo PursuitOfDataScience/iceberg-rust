@@ -45,6 +45,11 @@ impl HttpRequest {
         Ok(Self::new(builder.build()?))
     }
 
+    /// A copy to send again, unless the body is a stream.
+    pub(crate) fn try_clone(&self) -> Option<Self> {
+        self.inner.try_clone().map(Self::new)
+    }
+
     /// The wrapped request, for the client that sends it.
     pub(crate) fn into_inner(self) -> Request {
         self.inner
