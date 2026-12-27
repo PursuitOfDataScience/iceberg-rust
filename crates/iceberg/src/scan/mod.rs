@@ -852,8 +852,8 @@ impl TableScan {
 }
 
 pub(crate) struct BoundPredicates {
-    partition_bound_predicate: BoundPredicate,
-    snapshot_bound_predicate: BoundPredicate,
+    partition_bound_predicate: Arc<BoundPredicate>,
+    snapshot_bound_predicate: Arc<BoundPredicate>,
 }
 
 #[cfg(test)]
@@ -2517,6 +2517,30 @@ mod tests {
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].deletes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_the_files_of_a_plan_share_its_filter() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let scan = fixture
+            .table
+            .scan()
+            .with_filter(Reference::new("y").is_not_null());
+        let tasks: Vec<FileScanTask> = scan
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(std::ptr::eq(
+            tasks[0].predicate().unwrap(),
+            tasks[1].predicate().unwrap()
+        ));
     }
 
     #[tokio::test]

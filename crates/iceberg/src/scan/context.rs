@@ -201,7 +201,10 @@ impl ManifestEntryContext {
             )
             .await?;
 
-        FileScanTask::builder()
+        let predicate = self
+            .bound_predicates
+            .map(|predicates| predicates.snapshot_bound_predicate.clone());
+        let task = FileScanTask::builder()
             .with_file_size_in_bytes(self.manifest_entry.file_size_in_bytes())
             .with_start(0)
             .with_length(self.manifest_entry.file_size_in_bytes())
@@ -212,10 +215,6 @@ impl ManifestEntryContext {
             .with_data_file_format(self.manifest_entry.file_format())
             .with_schema(self.snapshot_schema)
             .with_project_field_ids(self.field_ids.to_vec())
-            .with_predicate(
-                self.bound_predicates
-                    .map(|x| x.as_ref().snapshot_bound_predicate.clone()),
-            )
             .with_deletes(deletes)
             .with_partition(Some(self.manifest_entry.data_file.partition.clone()))
             .with_partition_spec(self.partition_spec.clone())
@@ -231,7 +230,8 @@ impl ManifestEntryContext {
             .with_split_offsets(split_offsets_if_well_defined(
                 self.manifest_entry.data_file(),
             ))
-            .build()
+            .build()?;
+        Ok(task.with_shared_predicate(predicate))
     }
 
     /// Consume this `ManifestEntryContext`, returning a COW rewrite file candidate.
@@ -410,8 +410,8 @@ impl PlanContext {
                 (partition_filter, &self.snapshot_bound_predicate)
             {
                 Some(Arc::new(BoundPredicates {
-                    partition_bound_predicate: partition_bound_predicate.as_ref().clone(),
-                    snapshot_bound_predicate: snapshot_bound_predicate.as_ref().clone(),
+                    partition_bound_predicate: partition_bound_predicate.clone(),
+                    snapshot_bound_predicate: snapshot_bound_predicate.clone(),
                 }))
             } else {
                 None

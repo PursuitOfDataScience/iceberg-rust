@@ -85,9 +85,10 @@ pub struct FileScanTask {
     schema: SchemaRef,
     /// The field ids to project.
     project_field_ids: Vec<i32>,
-    /// The predicate to filter.
-    #[builder(default)]
-    predicate: Option<BoundPredicate>,
+    /// The predicate to filter, which the tasks of a scan share: it can hold
+    /// thousands of values, and a plan thousands of files.
+    #[builder(default, setter(transform = |predicate: Option<BoundPredicate>| predicate.map(Arc::new)))]
+    predicate: Option<Arc<BoundPredicate>>,
 
     /// The list of delete files that may need to be applied to this data file
     #[builder(default)]
@@ -226,7 +227,7 @@ impl FileScanTask {
 
     /// Returns the predicate of this file scan task.
     pub fn predicate(&self) -> Option<&BoundPredicate> {
-        self.predicate.as_ref()
+        self.predicate.as_deref()
     }
 
     /// Whether every row of the file matches the predicate, going by its partition values alone.
@@ -286,6 +287,12 @@ impl FileScanTask {
     /// Returns this task reading every row of the file that is not deleted.
     pub fn without_predicate(mut self) -> Self {
         self.predicate = None;
+        self
+    }
+
+    /// Returns this task with the row predicate that other tasks have, too.
+    pub(crate) fn with_shared_predicate(mut self, predicate: Option<Arc<BoundPredicate>>) -> Self {
+        self.predicate = predicate;
         self
     }
 
@@ -684,7 +691,7 @@ mod _serde {
                 data_file_format: value.data_file_format,
                 schema: &value.schema,
                 project_field_ids: &value.project_field_ids,
-                predicate: value.predicate.as_ref(),
+                predicate: value.predicate.as_deref(),
                 deletes: &value.deletes,
                 partition,
                 partition_spec: value.partition_spec.as_ref(),
@@ -1288,7 +1295,9 @@ mod tests {
             .unwrap();
             assert!(task.partition_matches_predicate().unwrap());
             let case = format!("{transform} {:?} {predicate}", task.partition);
-            task.predicate = Some(predicate.rewrite_not().bind(schema, true).unwrap());
+            task.predicate = Some(Arc::new(
+                predicate.rewrite_not().bind(schema, true).unwrap(),
+            ));
             assert_eq!(
                 task.partition_matches_predicate().unwrap(),
                 expected,
@@ -1308,7 +1317,9 @@ mod tests {
         let schema = Arc::new(schema);
         let partition = [Some(Literal::long(1))].into_iter().collect();
         let mut task = build_file_scan_task(schema.clone(), Some(partition), Some(spec)).unwrap();
-        task.predicate = Some(Reference::new("y").is_null().bind(schema, true).unwrap());
+        task.predicate = Some(Arc::new(
+            Reference::new("y").is_null().bind(schema, true).unwrap(),
+        ));
         assert!(!task.partition_matches_predicate().unwrap());
     }
 
