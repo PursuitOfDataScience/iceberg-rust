@@ -93,6 +93,7 @@ impl ArrowReader {
             row_group_filtering_enabled: self.options.row_group_filtering_enabled(),
             row_selection_enabled: self.options.row_selection_enabled(),
             bloom_filter_enabled: self.options.bloom_filter_enabled(),
+            file_limit: self.options.file_limit(),
             parquet_read_options: self.options.parquet_options().clone(),
             scan_metrics: scan_metrics.clone(),
             runtime: self.runtime,
@@ -149,6 +150,7 @@ struct FileScanTaskReader {
     row_group_filtering_enabled: bool,
     row_selection_enabled: bool,
     bloom_filter_enabled: bool,
+    file_limit: Option<usize>,
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
     runtime: Runtime,
@@ -216,6 +218,7 @@ impl FileScanTaskReader {
             task.predicate().is_some(),
             task.deletes(),
             self.row_selection_enabled,
+            self.file_limit.is_some(),
         );
         let opening = self
             .runtime
@@ -736,6 +739,10 @@ impl FileScanTaskReader {
         if let Some(selected_row_group_indices) = selected_row_group_indices {
             record_batch_stream_builder =
                 record_batch_stream_builder.with_row_groups(selected_row_group_indices);
+        }
+
+        if let Some(limit) = self.file_limit {
+            record_batch_stream_builder = record_batch_stream_builder.with_limit(limit);
         }
 
         // Build the batch stream and send all the RecordBatches that it generates
@@ -5275,6 +5282,93 @@ mod tests {
             scan(filtered(), true, options).await,
             (rows, bytes + offset_index_len + column_index_len)
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_file_limit_reads_only_the_pages_with_the_first_rows() {
+        use crate::expr::{Bind, Reference};
+        use crate::spec::Datum;
+
+        const ROWS: i32 = 200_000;
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/limit.parquet", tmp_dir.path().to_str().unwrap());
+        let field = Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            "1".to_string(),
+        )]));
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(1000)
+            .set_write_batch_size(1000)
+            .set_max_row_group_row_count(Some(150_000))
+            .build();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS));
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, arrow_schema.clone(), Some(props)).unwrap();
+        writer
+            .write(&RecordBatch::try_new(arrow_schema, vec![ids]).unwrap())
+            .unwrap();
+        writer.close().unwrap();
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let read = |limit, from: Option<i32>| {
+            let predicate = from.map(|from| {
+                Reference::new("id")
+                    .greater_than_or_equal_to(Datum::int(from))
+                    .bind(Arc::clone(&schema), true)
+                    .unwrap()
+            });
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(file_size)
+                .with_start(0)
+                .with_length(file_size)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(&schema))
+                .with_project_field_ids(vec![1])
+                .with_predicate(predicate)
+                .with_case_sensitive(true)
+                .build()
+                .unwrap();
+            let options = ReaderOptions::builder().with_file_limit(limit).build();
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(options)
+                .build();
+            async move {
+                let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+                let scan = reader.read(tasks).unwrap();
+                let metrics = scan.metrics().clone();
+                let batches: Vec<RecordBatch> = scan.stream().try_collect().await.unwrap();
+                let ids: Vec<i32> = batches
+                    .iter()
+                    .flat_map(|b| {
+                        let ids = b.column(0).as_primitive::<arrow_array::types::Int32Type>();
+                        ids.values().to_vec()
+                    })
+                    .collect();
+                (ids, metrics.bytes_read())
+            }
+        };
+
+        let (ids, bytes) = read(5, None).await;
+        assert_eq!(ids, [0, 1, 2, 3, 4]);
+        // The footer is fetched with a hint of its size, which is more than there is.
+        let (all, whole) = read(ROWS as usize + 1, None).await;
+        assert_eq!(all.len(), ROWS as usize);
+        assert!(whole - bytes > 700_000, "{bytes} of {whole} bytes");
+
+        // The limit counts rows that match, also over the end of a row group.
+        let (ids, _) = read(3, Some(149_999)).await;
+        assert_eq!(ids, [149_999, 150_000, 150_001]);
     }
 
     /// The reads a data file needs must finish even when nothing polls the scan,

@@ -2772,6 +2772,7 @@ mod tests {
             serialized,
             serde_json::json!({
                 "batch_size": 17, "data_file_concurrency_limit": 1,
+                "file_limit": null,
                 "row_group_filtering_enabled": true, "row_selection_enabled": true,
                 "bloom_filter_enabled": true,
                 "parquet_options": {

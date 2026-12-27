@@ -56,6 +56,9 @@ pub struct ArrowReaderOptions {
     /// Maximum in-flight data files, or the construction path's default when unset.
     #[builder(default = None, setter(strip_option))]
     data_file_concurrency_limit: Option<usize>,
+    /// Most rows to read of each data file, or all of them when unset.
+    #[builder(default = None, setter(strip_option(fallback = with_file_limit_opt)))]
+    file_limit: Option<usize>,
     /// Whether to prune row groups using their statistics.
     #[builder(default = true)]
     row_group_filtering_enabled: bool,
@@ -91,6 +94,14 @@ impl ArrowReaderOptions {
     /// Zero is treated as one.
     pub fn data_file_concurrency_limit(&self) -> Option<usize> {
         self.data_file_concurrency_limit
+    }
+
+    /// Returns the most rows that are read of each data file: the first ones that match the
+    /// predicate and are not deleted.
+    ///
+    /// Of a file with an offset index, only the pages are fetched that have these rows.
+    pub fn file_limit(&self) -> Option<usize> {
+        self.file_limit
     }
 
     /// Returns whether row-group statistics filtering is enabled.
@@ -175,13 +186,14 @@ impl ParquetReadOptions {
         has_predicate: bool,
         deletes: &[FileScanTaskDeleteFile],
         row_selection_enabled: bool,
+        limited: bool,
     ) -> Self {
         self.preload_column_index &= row_selection_enabled
             && (has_predicate
                 || deletes
                     .iter()
                     .any(|file| file.file_type() == DataContentType::EqualityDeletes));
-        self.preload_offset_index &= has_predicate || !deletes.is_empty();
+        self.preload_offset_index &= has_predicate || !deletes.is_empty() || limited;
         self
     }
 
@@ -257,6 +269,7 @@ mod tests {
             has_predicate,
             &deletes,
             row_selection_enabled,
+            false,
         );
         assert_eq!(
             (
