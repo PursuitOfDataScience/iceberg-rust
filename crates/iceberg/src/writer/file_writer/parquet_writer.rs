@@ -26,9 +26,8 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use parquet::arrow::AsyncArrowWriter;
-use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::async_writer::AsyncFileWriter as ArrowAsyncFileWriter;
-use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, Type as PhysicalType, ZstdLevel};
 use parquet::encryption::encrypt::FileEncryptionProperties;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::properties::{CdcOptions, WriterProperties};
@@ -38,13 +37,13 @@ use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
 use super::{FileWriter, FileWriterBuilder};
 use crate::arrow::{
-    ArrowFileReader, DEFAULT_MAP_FIELD_NAME, FieldMatchMode, NanValueCountVisitor,
-    get_parquet_stat_max_as_datum, get_parquet_stat_min_as_datum,
+    DEFAULT_MAP_FIELD_NAME, FieldMatchMode, NanValueCountVisitor, get_parquet_stat_max_as_datum,
+    get_parquet_stat_min_as_datum,
 };
 use crate::compression::CompressionCodec;
 use crate::encryption::{EncryptionManager, StandardKeyMetadata};
 use crate::error::invalid_data;
-use crate::io::{FileIO, FileWrite, OutputFile};
+use crate::io::{FileWrite, OutputFile};
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, Literal, MapType,
@@ -53,7 +52,7 @@ use crate::spec::{
     VariantType, index_parents, visit_schema,
 };
 use crate::transform::create_transform_function;
-use crate::writer::{CurrentFileStatus, DataFile};
+use crate::writer::CurrentFileStatus;
 use crate::{Error, ErrorKind, Result};
 
 /// ParquetWriterBuilder is used to builder a [`ParquetWriter`]
@@ -560,47 +559,61 @@ impl MinMaxColAggregator {
             return Ok(());
         }
 
-        let Some(value) = column.statistics() else {
+        // Parquet defines no order for INT96, so its min and max mean nothing.
+        let Some(value) = column
+            .statistics()
+            .filter(|value| value.physical_type() != PhysicalType::INT96)
+        else {
             self.drop_bounds(field_id);
             return Ok(());
         };
         let ty = ty.clone();
 
+        // Deprecated min and max fields compare bytes as signed.
+        let in_order = !value.is_min_max_deprecated();
         // A truncated string or binary min is a prefix of the min, and a
         // truncated max is a prefix with its last character incremented, so
         // both are still bounds. A truncated fixed value has the wrong length.
-        // Deprecated min and max fields compare bytes as signed.
-        let truncated_is_bound = matches!(ty, PrimitiveType::String | PrimitiveType::Binary)
-            && !value.is_min_max_deprecated();
-        let min_datum =
-            if value.min_bytes_opt().is_some() && (value.min_is_exact() || truncated_is_bound) {
-                let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
-                    return Err(Error::new(
-                        ErrorKind::Unexpected,
-                        format!("Statistics {value} is not match with field type {ty}."),
-                    ));
-                };
-                Some(min_datum)
-            } else {
-                None
+        // One of the right length is exact, though few writers say so.
+        let width = match value.physical_type() {
+            PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                usize::try_from(column.column_descr().type_length()).ok()
+            }
+            _ => None,
+        };
+        let truncated_is_bound = matches!(ty, PrimitiveType::String | PrimitiveType::Binary);
+        let is_bound = |bytes: Option<&[u8]>, exact: bool| {
+            bytes.is_some_and(|bytes| {
+                exact || in_order && (truncated_is_bound || width == Some(bytes.len()))
+            })
+        };
+        let min_datum = if is_bound(value.min_bytes_opt(), value.min_is_exact()) {
+            let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!("Statistics {value} is not match with field type {ty}."),
+                ));
             };
+            Some(min_datum)
+        } else {
+            None
+        };
         // Iceberg bounds must not be NaN.
         if !min_datum.as_ref().is_some_and(Datum::is_nan) {
             self.update_state_min(field_id, min_datum);
         }
 
-        let max_datum =
-            if value.max_bytes_opt().is_some() && (value.max_is_exact() || truncated_is_bound) {
-                let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value)? else {
-                    return Err(Error::new(
-                        ErrorKind::Unexpected,
-                        format!("Statistics {value} is not match with field type {ty}."),
-                    ));
-                };
-                Some(max_datum)
-            } else {
-                None
+        let max_datum = if is_bound(value.max_bytes_opt(), value.max_is_exact()) {
+            let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value)? else {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!("Statistics {value} is not match with field type {ty}."),
+                ));
             };
+            Some(max_datum)
+        } else {
+            None
+        };
         if !max_datum.as_ref().is_some_and(Datum::is_nan) {
             self.update_state_max(field_id, max_datum);
         }
@@ -630,48 +643,36 @@ impl MinMaxColAggregator {
 }
 
 impl ParquetWriter {
-    /// Describes existing Parquet files as data files of the table, with the metrics their
-    /// footers hold. Columns are matched by name. The partition values are left empty, so the
+    /// Describes a Parquet file that exists already as a data file of the table, with the metrics
+    /// that its footer holds.
+    ///
+    /// `schema` has the columns of the file: with the field ids that they have in the table, and
+    /// with the names and types that they have in the file. A column whose type the table has
+    /// widened gets bounds of the type in the file. The partition values are left empty, so the
     /// caller has to set them for a partitioned table.
-    pub async fn parquet_files_to_data_files(
-        file_io: &FileIO,
-        file_paths: Vec<String>,
+    pub fn describe_existing_file(
         table_metadata: &TableMetadata,
-    ) -> Result<Vec<DataFile>> {
-        // TODO: support adding to partitioned table
-        let mut data_files: Vec<DataFile> = Vec::new();
+        schema: SchemaRef,
+        footer: Arc<ParquetMetaData>,
+        file_path: String,
+        file_size_in_bytes: u64,
+    ) -> Result<DataFileBuilder> {
         let metrics_modes = MetricsModes::new(
             &TableProperties::new(table_metadata.properties()),
             table_metadata.current_schema(),
         )?;
-
-        for file_path in file_paths {
-            let input_file = file_io.new_input(&file_path)?;
-            let file_metadata = input_file.metadata().await?;
-            let file_size_in_bytes = file_metadata.size as usize;
-            let reader = input_file.reader().await?;
-
-            let mut parquet_reader = ArrowFileReader::new(file_metadata, reader);
-            let parquet_metadata = parquet_reader
-                .get_metadata(None)
-                .await
-                .map_err(|err| invalid_data!("Error reading Parquet metadata: {err}"))?;
-            let mut builder = ParquetWriter::parquet_to_data_file_builder(
-                table_metadata.current_schema().clone(),
-                parquet_metadata,
-                file_size_in_bytes,
-                file_path,
-                // TODO: Implement nan_value_counts here
-                HashMap::new(),
-                None,
-                &metrics_modes,
-            )?;
-            builder.partition_spec_id(table_metadata.default_partition_spec_id());
-            let data_file = builder.build().unwrap();
-            data_files.push(data_file);
-        }
-
-        Ok(data_files)
+        let mut builder = Self::parquet_to_data_file_builder(
+            schema,
+            footer,
+            file_size_in_bytes as usize,
+            file_path,
+            // Only reading the values tells.
+            HashMap::new(),
+            None,
+            &metrics_modes,
+        )?;
+        builder.partition_spec_id(table_metadata.default_partition_spec_id());
+        Ok(builder)
     }
 
     /// `ParquetMetadata` to data file builder
@@ -699,7 +700,8 @@ impl ParquetWriter {
         let (column_sizes, value_counts, null_value_counts, (lower_bounds, upper_bounds)) = {
             let mut per_col_size: HashMap<i32, u64> = HashMap::new();
             let mut per_col_val_num: HashMap<i32, u64> = HashMap::new();
-            let mut per_col_null_val_num: HashMap<i32, u64> = HashMap::new();
+            // `None` marks a column with a row group whose null count is unknown.
+            let mut per_col_null_val_num: HashMap<i32, Option<u64>> = HashMap::new();
             let mut min_max_agg = MinMaxColAggregator::new(schema);
 
             for row_group in metadata.row_groups() {
@@ -728,18 +730,23 @@ impl ParquetWriter {
                     *per_col_val_num.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.num_values() as u64;
 
-                    if let Some(null_count) = column_chunk_metadata
-                        .statistics()
-                        .and_then(Statistics::null_count_opt)
-                    {
-                        *per_col_null_val_num.entry(field_id).or_insert(0) += null_count;
-                    }
+                    let null_count = match column_chunk_metadata.num_values() {
+                        0 => Some(0),
+                        _ => column_chunk_metadata
+                            .statistics()
+                            .and_then(Statistics::null_count_opt),
+                    };
+                    let total = per_col_null_val_num.entry(field_id).or_insert(Some(0));
+                    *total = total.zip(null_count).map(|(total, more)| total + more);
                 }
             }
             (
                 per_col_size,
                 per_col_val_num,
-                per_col_null_val_num,
+                per_col_null_val_num
+                    .into_iter()
+                    .filter_map(|(field_id, count)| Some((field_id, count?)))
+                    .collect::<HashMap<_, _>>(),
                 min_max_agg.produce(),
             )
         };
@@ -1013,19 +1020,21 @@ mod tests {
     use futures::TryStreamExt;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::async_reader::AsyncFileReader;
     use parquet::basic::{
         BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType, ZstdLevel,
     };
-    use parquet::data_type::{ByteArray, FixedLenByteArray};
+    use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
+    use parquet::file::metadata::{FileMetaData, RowGroupMetaData};
     use parquet::file::statistics::ValueStatistics;
-    use parquet::schema::types::ColumnPath;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::{ColumnPath, SchemaDescriptor};
     use parquet_geospatial::testing::wkb_point_xy;
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
-    use crate::Runtime;
-    use crate::arrow::{ArrowReaderBuilder, schema_to_arrow_schema};
+    use crate::arrow::{ArrowFileReader, ArrowReaderBuilder, schema_to_arrow_schema};
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskStream};
     use crate::spec::decimal_utils::{decimal_mantissa, decimal_new, decimal_scale};
@@ -1037,6 +1046,7 @@ mod tests {
         DefaultFileNameGenerator, DefaultLocationGenerator, FileNameGenerator, LocationGenerator,
     };
     use crate::writer::tests::check_parquet_data_file;
+    use crate::{Runtime, TableCreation};
 
     fn schema_for_all_type() -> Schema {
         Schema::builder()
@@ -3583,6 +3593,159 @@ mod tests {
             .unwrap();
 
         assert_eq!(min_max_agg.produce(), (HashMap::new(), HashMap::new()));
+    }
+
+    /// The footer that another writer could have made: one that has never heard of exact
+    /// statistics, writes timestamps as INT96, and leaves out statistics at times.
+    #[test]
+    fn test_describe_existing_file_of_another_writer() {
+        let parquet_schema = parse_message_type(
+            "message schema {
+                optional int32 n;
+                optional int96 at;
+                optional fixed_len_byte_array(3) amount (DECIMAL(5, 2));
+                optional double x;
+            }",
+        )
+        .unwrap();
+        let descriptor = Arc::new(SchemaDescriptor::new(Arc::new(parquet_schema)));
+        let fixed = |cents: i32| FixedLenByteArray::from(cents.to_be_bytes()[1..].to_vec());
+        let row_group = |n: (i32, i32), cents: (i32, i32), x: Option<(f64, f64)>| {
+            let statistics = [
+                Some(Statistics::int32(
+                    Some(n.0),
+                    Some(n.1),
+                    None,
+                    Some(1),
+                    false,
+                )),
+                Some(Statistics::int96(
+                    Some(Int96::from(vec![1, 0, 0])),
+                    Some(Int96::from(vec![2, 0, 0])),
+                    None,
+                    Some(0),
+                    false,
+                )),
+                Some(Statistics::FixedLenByteArray(
+                    ValueStatistics::new(
+                        Some(fixed(cents.0)),
+                        Some(fixed(cents.1)),
+                        None,
+                        Some(0),
+                        false,
+                    )
+                    .with_min_is_exact(false)
+                    .with_max_is_exact(false),
+                )),
+                x.map(|x| Statistics::double(Some(x.0), Some(x.1), None, Some(2), false)),
+            ];
+            let columns = statistics.into_iter().enumerate().map(|(i, statistics)| {
+                let builder = ColumnChunkMetaData::builder(descriptor.column(i))
+                    .set_num_values(10)
+                    .set_total_compressed_size(100);
+                match statistics {
+                    Some(statistics) => builder.set_statistics(statistics),
+                    None => builder,
+                }
+                .build()
+                .unwrap()
+            });
+            RowGroupMetaData::builder(descriptor.clone())
+                .set_num_rows(10)
+                .set_column_metadata(columns.collect())
+                .build()
+                .unwrap()
+        };
+        let row_groups = vec![
+            row_group((3, 9), (-250, 100), None),
+            row_group((-1, 5), (-100, 12345), Some((0.5, 1.5))),
+        ];
+        let footer = ParquetMetaData::new(
+            FileMetaData::new(1, 20, None, None, descriptor.clone(), None),
+            row_groups,
+        );
+
+        // The table has widened "n" and "amount" since, and renamed "x".
+        let fields = |n, precision, x| {
+            let amount = PrimitiveType::Decimal {
+                precision,
+                scale: 2,
+            };
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "n", Type::Primitive(n)).into(),
+                    NestedField::optional(2, "at", Type::Primitive(PrimitiveType::Timestamptz))
+                        .into(),
+                    NestedField::optional(3, "amount", Type::Primitive(amount)).into(),
+                    NestedField::optional(4, x, Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap()
+        };
+        let metadata = |properties: &[(&str, &str)]| {
+            let creation = TableCreation::builder()
+                .name("t".to_string())
+                .location("memory://t".to_string())
+                .schema(fields(PrimitiveType::Long, 9, "ratio"))
+                .properties(
+                    properties
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string())),
+                )
+                .build();
+            TableMetadataBuilder::from_table_creation(creation)
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata
+        };
+        let describe = |metadata: &TableMetadata| {
+            ParquetWriter::describe_existing_file(
+                metadata,
+                Arc::new(fields(PrimitiveType::Int, 5, "x")),
+                Arc::new(footer.clone()),
+                "memory://elsewhere.parquet".to_string(),
+                4321,
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+        };
+
+        let amount = |cents| Datum::decimal_from_mantissa(cents, 5, 2).unwrap();
+        let file = describe(&metadata(&[]));
+        assert_eq!(file.file_path(), "memory://elsewhere.parquet");
+        assert_eq!(file.file_size_in_bytes(), 4321);
+        assert_eq!(file.record_count(), 20);
+        assert_eq!(
+            file.value_counts(),
+            &HashMap::from([(1, 20), (2, 20), (3, 20), (4, 20)])
+        );
+        // How many of "x" are null is not known, for all that one row group says.
+        assert_eq!(
+            file.null_value_counts(),
+            &HashMap::from([(1, 2), (2, 0), (3, 0)])
+        );
+        assert_eq!(file.nan_value_counts(), &HashMap::new());
+        assert_eq!(
+            file.lower_bounds(),
+            &HashMap::from([(1, Datum::int(-1)), (3, amount(-250))])
+        );
+        assert_eq!(
+            file.upper_bounds(),
+            &HashMap::from([(1, Datum::int(9)), (3, amount(12345))])
+        );
+
+        // The table names its columns as it has them now.
+        let file = describe(&metadata(&[
+            ("write.metadata.metrics.column.ratio", "none"),
+            ("write.metadata.metrics.column.n", "counts"),
+        ]));
+        assert_eq!(
+            file.value_counts(),
+            &HashMap::from([(1, 20), (2, 20), (3, 20)])
+        );
+        assert_eq!(file.lower_bounds(), &HashMap::from([(3, amount(-250))]));
     }
 
     /// Deprecated min and max fields order bytes as signed, so "\u{e9}" < "a".
