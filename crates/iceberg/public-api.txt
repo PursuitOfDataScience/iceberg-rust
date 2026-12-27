@@ -3563,6 +3563,7 @@ pub fn iceberg::table::Table::metadata(&self) -> &iceberg::spec::TableMetadata
 pub fn iceberg::table::Table::metadata_location(&self) -> core::option::Option<&str>
 pub fn iceberg::table::Table::metadata_location_result(&self) -> iceberg::Result<&str>
 pub fn iceberg::table::Table::metadata_ref(&self) -> iceberg::spec::TableMetadataRef
+pub fn iceberg::table::Table::read_restrictions(&self) -> core::option::Option<&iceberg::ReadRestrictions>
 pub fn iceberg::table::Table::reader_builder(&self) -> iceberg::arrow::ArrowReaderBuilder
 pub fn iceberg::table::Table::readonly(&self) -> bool
 pub fn iceberg::table::Table::scan(&self) -> iceberg::scan::TableScanBuilder<'_>
@@ -4262,6 +4263,7 @@ pub struct iceberg::ReadRestrictions
 impl iceberg::ReadRestrictions
 pub fn iceberg::ReadRestrictions::is_empty(&self) -> bool
 pub fn iceberg::ReadRestrictions::required_column_projections(&self) -> &[iceberg::RequiredColumnProjection]
+pub fn iceberg::ReadRestrictions::required_row_filter(&self) -> core::option::Option<&serde_json::value::Value>
 impl core::clone::Clone for iceberg::ReadRestrictions
 pub fn iceberg::ReadRestrictions::clone(&self) -> iceberg::ReadRestrictions
 impl core::cmp::Eq for iceberg::ReadRestrictions

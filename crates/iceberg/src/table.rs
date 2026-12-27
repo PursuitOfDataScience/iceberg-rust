@@ -256,7 +256,10 @@ impl Table {
         self
     }
 
-    pub(crate) fn read_restrictions(&self) -> Option<&ReadRestrictions> {
+    /// Returns the restrictions the catalog sent with the table, which a client has to
+    /// apply to every read, or refuse it. Scans and readers of this table refuse, but a
+    /// client that shows what manifests say about the data has to look for itself.
+    pub fn read_restrictions(&self) -> Option<&ReadRestrictions> {
         self.read_restrictions.as_ref()
     }
 

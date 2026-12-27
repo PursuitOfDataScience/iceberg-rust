@@ -41,6 +41,11 @@ impl ReadRestrictions {
         &self.required_column_projections
     }
 
+    /// Returns the predicate limiting which rows a reader may return.
+    pub fn required_row_filter(&self) -> Option<&serde_json::Value> {
+        self.required_row_filter.as_ref()
+    }
+
     /// Returns true when the restrictions impose nothing on a read.
     pub fn is_empty(&self) -> bool {
         self.required_column_projections.is_empty()
