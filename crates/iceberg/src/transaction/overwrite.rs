@@ -32,7 +32,9 @@ use crate::{Error, ErrorKind};
 /// Adds data files and removes listed data files by path.
 ///
 /// The operation is `Overwrite` when files are both added and removed, otherwise `Delete` or
-/// `Append`. There is no row-filter mode, and files committed concurrently are not checked.
+/// `Append`. There is no row-filter mode, and files committed concurrently are not checked: an
+/// action before this one in the same transaction can do that, see
+/// [`CustomAction::with_table`](crate::transaction::CustomAction::with_table).
 #[derive(Clone)]
 pub struct OverwriteAction {
     check_duplicate: bool,

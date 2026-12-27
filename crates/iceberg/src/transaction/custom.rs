@@ -19,13 +19,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 use crate::Result;
 use crate::spec::TableMetadata;
 use crate::table::Table;
 use crate::transaction::action::{ActionCommit, StatelessAction};
 
-type MakeUpdates = dyn Fn(&TableMetadata) -> Result<ActionCommit> + Send + Sync;
+type MakeUpdates = dyn Fn(Table) -> BoxFuture<'static, Result<ActionCommit>> + Send + Sync;
 
 /// A transaction action for changes to the metadata that no other action makes.
 ///
@@ -44,7 +45,28 @@ impl CustomAction {
         make: impl Fn(&TableMetadata) -> Result<ActionCommit> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            make: Arc::new(make),
+            make: Arc::new(move |table| {
+                let commit = make(table.metadata());
+                Box::pin(async { commit })
+            }),
+        }
+    }
+
+    /// Creates an action that commits what `make` returns, where that takes more than the
+    /// metadata, such as the manifests of a snapshot.
+    ///
+    /// An action without updates or requirements checks something. Before an
+    /// [`OverwriteAction`](crate::transaction::OverwriteAction) it can compare the files of the
+    /// table being committed to with those that the overwrite was planned from, and fail with
+    /// [`CommitErrorKind::Conflict`](crate::CommitErrorKind::Conflict). The overwrite requires
+    /// that its branch does not move after that.
+    pub fn with_table<F, Fut>(make: F) -> Self
+    where
+        F: Fn(Table) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ActionCommit>> + Send + 'static,
+    {
+        Self {
+            make: Arc::new(move |table| Box::pin(make(table))),
         }
     }
 }
@@ -58,7 +80,7 @@ impl fmt::Debug for CustomAction {
 #[async_trait]
 impl StatelessAction for CustomAction {
     async fn commit(&self, table: &Table) -> Result<ActionCommit> {
-        (self.make)(table.metadata())
+        (self.make)(table.clone()).await
     }
 }
 
@@ -74,8 +96,11 @@ mod tests {
         NestedField, PrimitiveType, Schema, Transform, Type, UnboundPartitionField,
         UnboundPartitionSpec,
     };
+    use crate::table::Table;
     use crate::test_utils::data_file;
-    use crate::transaction::tests::{make_v2_table, with_retry_properties};
+    use crate::transaction::tests::{
+        make_v2_table, make_v3_minimal_table_in_catalog, with_retry_properties,
+    };
     use crate::transaction::{ActionCommit, ApplyTransactionAction, Transaction};
     use crate::{
         Catalog, CommitErrorKind, Error, ErrorKind, NamespaceIdent, TableCreation,
@@ -142,6 +167,36 @@ mod tests {
         let snapshot = metadata.current_snapshot().unwrap();
         assert_eq!(snapshot.schema_id(), Some(metadata.current_schema_id()));
         assert_eq!(metadata.current_schema_id(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_check_stops_the_transaction_it_is_part_of() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let append = |table: &Table, path: &str| {
+            let one_manifest_at_most = CustomAction::with_table(|table| async move {
+                if let Some(snapshot) = table.metadata().current_snapshot() {
+                    let manifests = table.manifest_list_reader(snapshot).load().await?;
+                    if manifests.entries().len() > 1 {
+                        let conflict = ErrorKind::Commit(CommitErrorKind::Conflict);
+                        return Err(Error::new(conflict, "too many manifests"));
+                    }
+                }
+                Ok(ActionCommit::new(vec![], vec![]))
+            });
+            let tx = one_manifest_at_most.apply(Transaction::new(table)).unwrap();
+            let files = vec![data_file(table, path, 1)];
+            tx.fast_append().add_data_files(files).apply(tx).unwrap()
+        };
+
+        let first = append(&table, "1.parquet").commit(&catalog).await.unwrap();
+        // The check looks at the table of the commit, not at the one the transaction is made from.
+        let stale = append(&table, "3.parquet");
+        append(&first, "2.parquet").commit(&catalog).await.unwrap();
+        let err = stale.commit(&catalog).await.unwrap_err();
+        assert_eq!(err.message(), "too many manifests");
+        let table = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(table.metadata().snapshots().len(), 2);
     }
 
     #[tokio::test]
