@@ -32,8 +32,9 @@ use crate::{Error, ErrorKind};
 /// Adds data files and removes listed data files by path.
 ///
 /// The operation is `Overwrite` when files are both added and removed, otherwise `Delete` or
-/// `Append`. There is no row-filter mode, and files committed concurrently are not checked: an
-/// action before this one in the same transaction can do that, see
+/// `Append`, and `Replace` if [`Self::rows_stay_as_they_are`] says so. There is no row-filter
+/// mode, and files committed concurrently are not checked: an action before this one in the same
+/// transaction can do that, see
 /// [`CustomAction::with_table`](crate::transaction::CustomAction::with_table).
 #[derive(Clone)]
 pub struct OverwriteAction {
@@ -45,6 +46,8 @@ pub struct OverwriteAction {
     deleted_data_files: Vec<DataFile>,
     removed_delete_files: Vec<DataFile>,
     branch: String,
+    replace: bool,
+    manifest_min_merge_count: Option<usize>,
 }
 
 impl OverwriteAction {
@@ -58,12 +61,31 @@ impl OverwriteAction {
             deleted_data_files: vec![],
             removed_delete_files: vec![],
             branch: MAIN_BRANCH.to_string(),
+            replace: false,
+            manifest_min_merge_count: None,
         }
     }
 
     /// Commit to this branch instead of `main`. The commit fails if the table has no such branch.
     pub fn to_branch(mut self, branch: impl Into<String>) -> Self {
         self.branch = branch.into();
+        self
+    }
+
+    /// Say that the added files have the rows of the removed ones, as a compaction writes them.
+    /// The operation is then `Replace`, which tells whoever follows the changes of the table that
+    /// there are none. The caller has to make sure that it is so.
+    ///
+    /// Without any file, the commit does nothing but merge manifests.
+    pub fn rows_stay_as_they_are(mut self) -> Self {
+        self.replace = true;
+        self
+    }
+
+    /// Merge the new manifests from this many on, instead of as many as the table's
+    /// `commit.manifest.min-count-to-merge` says.
+    pub fn with_manifest_min_merge_count(mut self, count: usize) -> Self {
+        self.manifest_min_merge_count = Some(count);
         self
     }
 
@@ -129,7 +151,7 @@ impl OverwriteAction {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.added_data_files.is_empty() && self.deleted_data_files.is_empty() {
+        if self.added_data_files.is_empty() && self.deleted_data_files.is_empty() && !self.replace {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
                 "No added or deleted data files found",
@@ -180,6 +202,7 @@ impl TransactionAction for OverwriteAction {
             self.added_data_files.is_empty(),
             self.deleted_data_files.is_empty(),
         ) {
+            _ if self.replace => Operation::Replace,
             (true, false) => Operation::Delete,
             (false, true) => Operation::Append,
             _ => Operation::Overwrite,
@@ -193,6 +216,7 @@ impl TransactionAction for OverwriteAction {
                 .removed_data_files(self.deleted_data_files.clone())
                 .removed_delete_files(self.removed_delete_files.clone())
                 .fail_missing_delete_paths(true)
+                .manifest_min_merge_count(self.manifest_min_merge_count)
                 .build(),
         )
     }
@@ -561,5 +585,61 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
             assert!(err.message().contains(words), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_replacement_changes_no_rows_and_merges_the_manifests() {
+        let catalog = new_memory_catalog().await;
+        let mut table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let files: Vec<DataFile> = ["a", "b", "c"]
+            .iter()
+            .map(|name| data_file(&table, &format!("test/{name}.parquet"), 1))
+            .collect();
+        for file in &files {
+            table = append(&catalog, &table, vec![file.clone()]).await;
+        }
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .rows_stay_as_they_are()
+            .with_manifest_min_merge_count(1)
+            .add_data_files(vec![data_file(&table, "test/ab.parquet", 2)])
+            .delete_data_files(files[..2].to_vec());
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        assert_eq!(snapshot.summary().operation, Operation::Replace);
+        let summary = &snapshot.summary().additional_properties;
+        assert_eq!(summary["added-records"], "2");
+        assert_eq!(summary["deleted-records"], "2");
+        assert_eq!(summary["total-records"], "3");
+        assert_eq!(summary["total-data-files"], "2");
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        assert_eq!(list.entries().len(), 1);
+        assert_eq!(current_manifest_entries(&table).await, [
+            (ManifestStatus::Deleted, "test/a.parquet".to_string()),
+            (ManifestStatus::Added, "test/ab.parquet".to_string()),
+            (ManifestStatus::Deleted, "test/b.parquet".to_string()),
+            (ManifestStatus::Existing, "test/c.parquet".to_string()),
+        ]);
+
+        // Without any file only the manifests are written again.
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .rows_stay_as_they_are()
+            .with_manifest_min_merge_count(1);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        assert_eq!(snapshot.summary().operation, Operation::Replace);
+        let summary = &snapshot.summary().additional_properties;
+        assert_eq!(summary["total-records"], "3");
+        assert!(!summary.contains_key("added-records"));
+
+        // Without a word about it, that is an error.
+        let action = Transaction::new(&table).overwrite();
+        let err = commit_with_fresh_state(action, &table).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
     }
 }

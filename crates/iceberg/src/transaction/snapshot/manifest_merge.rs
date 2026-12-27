@@ -40,6 +40,8 @@ use crate::spec::{
 /// values they inherited from the manifest list.
 pub(crate) struct ManifestMergeManager {
     content: ManifestContentType,
+    /// Takes the place of the table's `commit.manifest.min-count-to-merge`.
+    min_count: Option<usize>,
     /// The manifests of a bin → the manifest they were merged into.
     merged: HashMap<Vec<ManifestKey>, ManifestFile>,
     /// Format version the merges were written under; an upgrade invalidates
@@ -48,9 +50,10 @@ pub(crate) struct ManifestMergeManager {
 }
 
 impl ManifestMergeManager {
-    pub(crate) fn new(content: ManifestContentType) -> Self {
+    pub(crate) fn new(content: ManifestContentType, min_count: Option<usize>) -> Self {
         Self {
             content,
+            min_count,
             merged: HashMap::new(),
             format_version: None,
         }
@@ -79,7 +82,10 @@ impl ManifestMergeManager {
         let Some(first) = manifests.first().map(|m| m.manifest_path.clone()) else {
             return Ok(manifests);
         };
-        let min_count = properties.manifest_min_merge_count()?;
+        let min_count = match self.min_count {
+            Some(count) => count,
+            None => properties.manifest_min_merge_count()?,
+        };
         let target_size = properties.manifest_target_size_bytes()?;
 
         let format_version = ctx.format_version();

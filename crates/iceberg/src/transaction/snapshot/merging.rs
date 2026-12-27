@@ -74,6 +74,9 @@ pub(crate) struct MergingIntent {
     /// Whether the summary resets table totals (a full-table overwrite).
     #[builder(default)]
     truncate_full_table: bool,
+    /// Takes the place of the table's `commit.manifest.min-count-to-merge`.
+    #[builder(default)]
+    manifest_min_merge_count: Option<usize>,
 }
 
 impl MergingIntent {
@@ -162,8 +165,14 @@ impl MergingSnapshotProducer {
                 .fail_missing_delete_paths(intent.fail_missing_delete_paths())
                 .dangling_dvs_for(intent.removed_data_files())
                 .build(),
-            data_merge: ManifestMergeManager::new(ManifestContentType::Data),
-            delete_merge: ManifestMergeManager::new(ManifestContentType::Deletes),
+            data_merge: ManifestMergeManager::new(
+                ManifestContentType::Data,
+                intent.manifest_min_merge_count,
+            ),
+            delete_merge: ManifestMergeManager::new(
+                ManifestContentType::Deletes,
+                intent.manifest_min_merge_count,
+            ),
             intent,
             snapshot_id: None,
             attempt: 0,
