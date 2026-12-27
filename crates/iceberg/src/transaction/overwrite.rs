@@ -41,6 +41,7 @@ pub struct OverwriteAction {
     added_data_files: Vec<DataFile>,
     added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
+    removed_delete_files: Vec<DataFile>,
     branch: String,
 }
 
@@ -53,6 +54,7 @@ impl OverwriteAction {
             added_data_files: vec![],
             added_paths: HashSet::new(),
             deleted_data_files: vec![],
+            removed_delete_files: vec![],
             branch: MAIN_BRANCH.to_string(),
         }
     }
@@ -93,6 +95,20 @@ impl OverwriteAction {
         self
     }
 
+    /// Specify delete files to be removed along with the data files they apply to.
+    ///
+    /// The caller has to make sure that they apply to no other live data file, whose deleted
+    /// rows would come back. Deletion vectors of the removed data files go without being named.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for data files and for paths that
+    /// are not live in the current snapshot.
+    pub fn remove_delete_files(mut self, delete_files: impl IntoIterator<Item = DataFile>) -> Self {
+        self.removed_delete_files.extend(delete_files);
+        self
+    }
+
     /// Set commit UUID for the snapshot.
     ///
     /// The UUID names the metadata files this action writes, so it must be
@@ -130,6 +146,16 @@ impl OverwriteAction {
             ));
         }
         if let Some(data_file) = self
+            .removed_delete_files
+            .iter()
+            .find(|f| f.content_type() == DataContentType::Data)
+        {
+            return Err(invalid_data!(
+                "Cannot remove a data file as a delete file: {}",
+                data_file.file_path()
+            ));
+        }
+        if let Some(data_file) = self
             .deleted_data_files
             .iter()
             .find(|f| self.added_paths.contains(f.file_path()))
@@ -163,6 +189,7 @@ impl TransactionAction for OverwriteAction {
                 .snapshot_properties(self.snapshot_properties.clone())
                 .added_data_files(self.added_data_files.clone())
                 .removed_data_files(self.deleted_data_files.clone())
+                .removed_delete_files(self.removed_delete_files.clone())
                 .fail_missing_delete_paths(true)
                 .build(),
         )
@@ -400,6 +427,53 @@ mod tests {
         let preserved =
             delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
         assert_eq!(preserved, original);
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_removes_delete_files_it_is_given() {
+        let base = make_v2_minimal_table();
+        let data = data_file(&base, "test/a.parquet", 1);
+        let table = append_to(&base, vec![data.clone()]).await;
+        let deletes = DataFile {
+            content: DataContentType::PositionDeletes,
+            ..data_file(&table, "test/deletes.parquet", 1)
+        };
+        let mut producer = MergingSnapshotProducer::new(
+            MergingIntent::builder()
+                .operation(Operation::Overwrite)
+                .added_delete_files(vec![deletes.clone()])
+                .build(),
+        );
+        let updates = producer.apply(&table).await.unwrap().take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+
+        let refused = Transaction::new(&table)
+            .overwrite()
+            .delete_data_files([data.clone()])
+            .remove_delete_files([data.clone()]);
+        let err = commit_with_fresh_state(refused, &table)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+
+        let action = Transaction::new(&table)
+            .overwrite()
+            .delete_data_files([data])
+            .remove_delete_files([deletes]);
+        let updates = commit_with_fresh_state(action, &table)
+            .await
+            .unwrap()
+            .take_updates();
+        let table = Transaction::update_table_metadata(table, &updates).unwrap();
+        let summary = table.metadata().current_snapshot().unwrap().summary();
+        assert_eq!(summary.operation, Operation::Delete);
+        assert_eq!(summary.additional_properties["removed-delete-files"], "1");
+        assert_eq!(summary.additional_properties["total-delete-files"], "0");
+        assert_eq!(current_manifest_entries(&table).await, [
+            (ManifestStatus::Deleted, "test/a.parquet".to_string()),
+            (ManifestStatus::Deleted, "test/deletes.parquet".to_string()),
+        ]);
     }
 
     #[tokio::test]
