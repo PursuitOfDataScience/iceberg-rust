@@ -23,10 +23,14 @@ use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
 use crate::error::invalid_data;
-use crate::expr::BoundPredicate;
+use crate::expr::visitors::bound_predicate_visitor::visit;
+use crate::expr::visitors::expression_evaluator::ExpressionEvaluatorVisitor;
+use crate::expr::visitors::strict_projection::StrictProjection;
+use crate::expr::{Bind, BoundPredicate};
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, ManifestEntryRef, NameMapping, PartitionSpec,
-    PartitionSpecRef, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
+    PartitionSpecRef, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct,
+    StructType, Transform,
 };
 use crate::{Error, Result};
 
@@ -223,6 +227,66 @@ impl FileScanTask {
     /// Returns the predicate of this file scan task.
     pub fn predicate(&self) -> Option<&BoundPredicate> {
         self.predicate.as_ref()
+    }
+
+    /// Whether every row of the file matches the predicate, going by its partition values alone.
+    ///
+    /// `false` says that the file has to be read to find out. Without a predicate, all rows match.
+    ///
+    /// Some writers rounded times before 1970 towards 1970 in time transforms, so partition
+    /// values up to 1970 do not count as an answer.
+    pub fn partition_matches_predicate(&self) -> Result<bool> {
+        let Some(predicate) = &self.predicate else {
+            return Ok(true);
+        };
+        let (Some(spec), Some(partition)) = (&self.partition_spec, &self.partition) else {
+            return Ok(false);
+        };
+        let has_dropped_source_column = spec
+            .fields()
+            .iter()
+            .any(|field| self.schema.field_by_id(field.source_id).is_none());
+        let is_uncertain = spec
+            .fields()
+            .iter()
+            .zip(partition.fields())
+            .any(|(field, value)| {
+                matches!(
+                    field.transform,
+                    Transform::Year | Transform::Month | Transform::Day | Transform::Hour
+                ) && matches!(
+                    value.as_ref().and_then(|value| value.as_primitive_literal()),
+                    Some(PrimitiveLiteral::Int(value)) if value <= 0
+                )
+            });
+        if has_dropped_source_column || is_uncertain {
+            return Ok(false);
+        }
+
+        let partition_schema = Schema::builder()
+            .with_schema_id(spec.spec_id())
+            .with_fields(spec.partition_type(&self.schema)?.fields().to_owned())
+            .build()?;
+        let filter = StrictProjection::new(spec.clone())
+            .strict_project(predicate)?
+            .rewrite_not()
+            .bind(Arc::new(partition_schema), true)?;
+        visit(&mut ExpressionEvaluatorVisitor::new(partition), &filter)
+    }
+
+    /// Returns this task reading these fields of the same rows.
+    ///
+    /// The ids can include those of metadata columns, such as
+    /// [`RESERVED_FIELD_ID_POS`](crate::metadata_columns::RESERVED_FIELD_ID_POS).
+    pub fn with_project_field_ids(mut self, field_ids: Vec<i32>) -> Self {
+        self.project_field_ids = field_ids;
+        self
+    }
+
+    /// Returns this task reading every row of the file that is not deleted.
+    pub fn without_predicate(mut self) -> Self {
+        self.predicate = None;
+        self
     }
 
     /// Clears the row predicate of this file scan task.
@@ -1038,6 +1102,7 @@ mod tests {
 
     use super::*;
     use crate::ErrorKind;
+    use crate::expr::Reference;
     use crate::spec::{
         DataFileBuilder, Literal, ManifestEntry, ManifestStatus, NestedField, PrimitiveLiteral,
         PrimitiveType, Transform, Type,
@@ -1084,6 +1149,167 @@ mod tests {
                 .unwrap(),
         );
         (schema, partition_spec)
+    }
+
+    #[test]
+    fn test_partition_matches_predicate() {
+        let x = || Reference::new("x");
+        let time = |text: &str| Datum::timestamp_from_str(text).unwrap();
+        // 2024-01-02 and 1970-01-01, in days.
+        let (day, first_day) = (Some(Literal::date(19_724)), Some(Literal::date(0)));
+        let long = |value| Some(Literal::long(value));
+        let text = |value: &str| Some(Literal::string(value));
+        use PrimitiveType as P;
+        use Transform as T;
+        let cases = [
+            (
+                P::Long,
+                T::Identity,
+                long(5),
+                x().equal_to(Datum::long(5)),
+                true,
+            ),
+            (
+                P::Long,
+                T::Identity,
+                long(5),
+                x().greater_than(Datum::long(5)),
+                false,
+            ),
+            (
+                P::Long,
+                T::Identity,
+                long(5),
+                x().is_in([Datum::long(4), Datum::long(5)]),
+                true,
+            ),
+            (P::Long, T::Identity, None, x().is_null(), true),
+            (
+                P::Long,
+                T::Identity,
+                None,
+                x().less_than(Datum::long(5)),
+                false,
+            ),
+            (
+                P::Long,
+                T::Identity,
+                long(5),
+                !x().equal_to(Datum::long(4)),
+                true,
+            ),
+            (P::Long, T::Void, None, x().is_null(), false),
+            (
+                P::Long,
+                T::Truncate(10),
+                long(20),
+                x().greater_than_or_equal_to(Datum::long(20)),
+                true,
+            ),
+            (
+                P::Long,
+                T::Truncate(10),
+                long(20),
+                x().greater_than_or_equal_to(Datum::long(21)),
+                false,
+            ),
+            (
+                P::String,
+                T::Truncate(2),
+                text("ab"),
+                x().starts_with(Datum::string("a")),
+                true,
+            ),
+            (
+                P::String,
+                T::Truncate(2),
+                text("ab"),
+                x().starts_with(Datum::string("abc")),
+                false,
+            ),
+            (
+                P::Timestamp,
+                T::Day,
+                day.clone(),
+                x().greater_than_or_equal_to(time("2024-01-02T00:00:00")),
+                true,
+            ),
+            (
+                P::Timestamp,
+                T::Day,
+                day.clone(),
+                x().greater_than_or_equal_to(time("2024-01-02T00:00:01")),
+                false,
+            ),
+            (
+                P::Timestamp,
+                T::Day,
+                day.clone(),
+                x().less_than(time("2024-01-03T00:00:00")),
+                true,
+            ),
+            (
+                P::Timestamp,
+                T::Day,
+                day.clone(),
+                x().less_than_or_equal_to(time("2024-01-02T23:59:59")),
+                false,
+            ),
+            (
+                P::Timestamp,
+                T::Day,
+                first_day,
+                x().less_than(time("2024-01-02T00:00:00")),
+                false,
+            ),
+        ];
+        for (source, transform, value, predicate, expected) in cases {
+            let (schema, _) = schema_and_spec(source, T::Identity);
+            let schema = {
+                let field = schema.field_by_id(1).unwrap().clone();
+                let field = NestedField::optional(1, "x", (*field.field_type).clone());
+                Arc::new(
+                    Schema::builder()
+                        .with_fields([Arc::new(field)])
+                        .build()
+                        .unwrap(),
+                )
+            };
+            let spec = PartitionSpec::builder(schema.clone())
+                .add_partition_field("x", "part", transform)
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut task = build_file_scan_task(
+                schema.clone(),
+                Some([value].into_iter().collect()),
+                Some(Arc::new(spec)),
+            )
+            .unwrap();
+            assert!(task.partition_matches_predicate().unwrap());
+            let case = format!("{transform} {:?} {predicate}", task.partition);
+            task.predicate = Some(predicate.rewrite_not().bind(schema, true).unwrap());
+            assert_eq!(
+                task.partition_matches_predicate().unwrap(),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_partition_of_a_dropped_column_does_not_answer() {
+        let (_, spec) = schema_and_spec(PrimitiveType::Long, Transform::Identity);
+        let other = NestedField::optional(2, "y", Type::Primitive(PrimitiveType::Long));
+        let schema = Schema::builder()
+            .with_fields([Arc::new(other)])
+            .build()
+            .unwrap();
+        let schema = Arc::new(schema);
+        let partition = [Some(Literal::long(1))].into_iter().collect();
+        let mut task = build_file_scan_task(schema.clone(), Some(partition), Some(spec)).unwrap();
+        task.predicate = Some(Reference::new("y").is_null().bind(schema, true).unwrap());
+        assert!(!task.partition_matches_predicate().unwrap());
     }
 
     fn build_delete_file_task(
