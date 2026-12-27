@@ -325,10 +325,14 @@ impl PlanContext {
         let Some(added_by) = &self.added_by else {
             return Ok(vec![(None, self.manifest_list_reader.load().await?)]);
         };
-        futures::stream::iter(added_by)
-            .map(|(snapshot_id, reader)| async move {
-                Ok((Some(*snapshot_id), reader.load().await?))
-            })
+        // A function rather than a closure, and called before the stream asks: a plan with either
+        // in its place could not move between threads.
+        async fn load(
+            (snapshot_id, reader): &(i64, ManifestListReader),
+        ) -> Result<(Option<i64>, Arc<ManifestList>)> {
+            Ok((Some(*snapshot_id), reader.load().await?))
+        }
+        futures::stream::iter(added_by.iter().map(load).collect::<Vec<_>>())
             .buffered(concurrency_limit.max(1))
             .try_collect()
             .await

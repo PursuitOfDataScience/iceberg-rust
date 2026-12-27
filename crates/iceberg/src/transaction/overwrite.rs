@@ -702,6 +702,12 @@ mod tests {
         ]);
         assert_eq!(planned(&table, &added[3..]).await, ["test/e.parquet"]);
         assert_eq!(planned(&table, &added).await.len(), 5);
+        // As part of a task that threads hand on to each other.
+        fn sent<T: Send>(future: T) -> T {
+            future
+        }
+        let scan = table.scan().added_by(added.clone()).build().unwrap();
+        assert!(sent(scan.plan_files()).await.is_ok());
         // Named twice, a snapshot still counts once, and none of them adds nothing.
         assert_eq!(planned(&table, &[added[0], added[0]]).await.len(), 1);
         assert!(planned(&table, &[]).await.is_empty());
