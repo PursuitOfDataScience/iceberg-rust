@@ -54,6 +54,7 @@ mod action;
 
 pub use action::*;
 mod append;
+mod custom;
 mod expire_snapshots;
 mod manage_snapshots;
 mod overwrite;
@@ -75,6 +76,7 @@ use crate::spec::TableProperties;
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
+pub use crate::transaction::custom::CustomAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::manage_snapshots::{ManageSnapshotsAction, SnapshotTarget};
 pub use crate::transaction::overwrite::OverwriteAction;
