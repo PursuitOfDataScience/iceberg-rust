@@ -25,7 +25,6 @@ use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{DataFile, Datum, PrimitiveLiteral};
 use crate::{Error, ErrorKind};
 
-const IN_PREDICATE_LIMIT: usize = 200;
 const ROWS_MIGHT_MATCH: crate::Result<bool> = Ok(true);
 const ROWS_CANNOT_MATCH: crate::Result<bool> = Ok(false);
 
@@ -448,18 +447,13 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
     fn r#in(
         &mut self,
         reference: &BoundReference,
-        literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        _literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
     ) -> crate::Result<bool> {
         let field_id = reference.field().id;
 
         if self.contains_nulls_only(field_id) || self.contains_nans_only(field_id) {
             return ROWS_CANNOT_MATCH;
-        }
-
-        if literals.len() > IN_PREDICATE_LIMIT {
-            // skip evaluating the predicate if the number of values is too big
-            return ROWS_MIGHT_MATCH;
         }
 
         let lower_bound = self
@@ -473,10 +467,10 @@ impl BoundPredicateVisitor for InclusiveMetricsEvaluator<'_> {
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune.
-        if super::all_literals_outside_bounds(
+        if super::set_outside_bounds(
             super::finite_bound(lower_bound.as_deref()),
             super::finite_bound(upper_bound.as_deref()),
-            literals,
+            predicate,
         ) {
             return ROWS_CANNOT_MATCH;
         }
@@ -1777,10 +1771,13 @@ mod test {
         let result =
             InclusiveMetricsEvaluator::eval(&r#in_int("id", &ids), &get_test_file_1(), true)
                 .unwrap();
-        assert!(
-            result,
-            "Should read: number of items in In expression greater than threshold"
-        );
+        assert!(!result, "Should skip: none of many values is in the range");
+
+        let ids = (-400..=0).chain([INT_MIN_VALUE]).collect::<Vec<_>>();
+        let result =
+            InclusiveMetricsEvaluator::eval(&r#in_int("id", &ids), &get_test_file_1(), true)
+                .unwrap();
+        assert!(result, "Should read: one of many values is in the range");
     }
 
     #[test]

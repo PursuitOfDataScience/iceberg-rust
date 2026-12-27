@@ -17,6 +17,7 @@
 
 use fnv::FnvHashSet;
 
+use crate::expr::BoundPredicate;
 use crate::spec::{Datum, PrimitiveType};
 
 pub(crate) mod bloom_filter_evaluator;
@@ -59,6 +60,20 @@ pub(crate) fn all_literals_outside_bounds(
         (Some(lower), None) => literals.iter().all(|datum| datum.lt(lower)),
         (None, Some(upper)) => literals.iter().all(|datum| datum.gt(upper)),
         (None, None) => false,
+    }
+}
+
+/// Returns true if every value of a set predicate is provably outside the inclusive
+/// `[lower, upper]` range, like [`all_literals_outside_bounds`]. However many values there
+/// are, this takes little time, so that a long list still skips what has none of them.
+pub(crate) fn set_outside_bounds(
+    lower: Option<&Datum>,
+    upper: Option<&Datum>,
+    predicate: &BoundPredicate,
+) -> bool {
+    match predicate {
+        BoundPredicate::Set(set) => set.is_outside_bounds(lower, upper),
+        _ => false,
     }
 }
 

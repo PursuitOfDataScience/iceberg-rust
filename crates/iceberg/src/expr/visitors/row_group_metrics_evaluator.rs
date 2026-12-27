@@ -35,7 +35,6 @@ pub(crate) struct RowGroupMetricsEvaluator<'a> {
     snapshot_schema: &'a Schema,
 }
 
-const IN_PREDICATE_LIMIT: usize = 200;
 const ROW_GROUP_MIGHT_MATCH: Result<bool> = Ok(true);
 const ROW_GROUP_CANT_MATCH: Result<bool> = Ok(false);
 
@@ -483,18 +482,13 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
     fn r#in(
         &mut self,
         reference: &BoundReference,
-        literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        _literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
     ) -> Result<bool> {
         let field_id = reference.field().id;
 
         if self.contains_nulls_only(field_id) {
             return ROW_GROUP_CANT_MATCH;
-        }
-
-        if literals.len() > IN_PREDICATE_LIMIT {
-            // skip evaluating the predicate if the number of values is too big
-            return ROW_GROUP_MIGHT_MATCH;
         }
 
         let Some((stats, primitive_type)) = self.stats_and_type_for_field_id(field_id)? else {
@@ -505,10 +499,10 @@ impl BoundPredicateVisitor for RowGroupMetricsEvaluator<'_> {
 
         // A NaN bound is unreliable on that side only. Drop it to unbounded
         // so a valid bound can still prune. See InclusiveMetricsEvaluator.
-        if super::all_literals_outside_bounds(
+        if super::set_outside_bounds(
             super::finite_bound(lower_bound.as_ref()),
             super::finite_bound(upper_bound.as_ref()),
-            literals,
+            predicate,
         ) {
             return ROW_GROUP_CANT_MATCH;
         }
@@ -541,7 +535,6 @@ mod tests {
     use parquet::schema::types::{
         ColumnDescriptor, ColumnPath, SchemaDescriptor, Type as parquetSchemaType,
     };
-    use rand::Rng;
 
     use super::RowGroupMetricsEvaluator;
     use crate::expr::{Bind, Predicate, Reference};
@@ -1689,9 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_true_for_too_many_literals_filter_is_in() -> Result<()> {
-        let mut rng = rand::rng();
-
+    fn eval_is_in_with_many_literals() -> Result<()> {
         let row_group_metadata = create_row_group_metadata(
             1,
             1,
@@ -1708,21 +1699,20 @@ mod tests {
 
         let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
 
-        let filter = Reference::new("col_float")
-            .is_in(
-                std::iter::repeat_with(|| Datum::float(rng.random_range(0.0_f32..10.0_f32)))
-                    .take(1000),
+        let might_match = |values: std::ops::Range<i32>| {
+            let filter = Reference::new("col_float")
+                .is_in(values.map(|i| Datum::float(i as f32 / 100.0)))
+                .bind(iceberg_schema_ref.clone(), false)?;
+            RowGroupMetricsEvaluator::eval(
+                &filter,
+                &row_group_metadata,
+                &field_id_map,
+                iceberg_schema_ref.as_ref(),
             )
-            .bind(iceberg_schema_ref.clone(), false)?;
+        };
 
-        let result = RowGroupMetricsEvaluator::eval(
-            &filter,
-            &row_group_metadata,
-            &field_id_map,
-            iceberg_schema_ref.as_ref(),
-        )?;
-
-        assert!(result);
+        assert!(!might_match(0..1000)?);
+        assert!(might_match(200..1200)?);
         Ok(())
     }
 

@@ -45,6 +45,7 @@ unused_qualifications = "deny"
 
 [workspace.dependencies]
 aes-gcm = "0.11"
+ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
 anyhow = "1.0.72"
 apache-avro = { version = "0.22", features = ["snappy", "zstandard"] }
 array-init = "2"

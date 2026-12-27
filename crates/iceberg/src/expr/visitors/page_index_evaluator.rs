@@ -34,8 +34,6 @@ use crate::spec::decimal_utils::i128_from_be_bytes;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType, Schema};
 use crate::{Error, ErrorKind, Result};
 
-const IN_PREDICATE_LIMIT: usize = 200;
-
 enum MissingColBehavior {
     CantMatch,
     MightMatch,
@@ -969,15 +967,11 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
     fn r#in(
         &mut self,
         reference: &BoundReference,
-        literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        _literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
         let field_id = reference.field().id;
 
-        if literals.len() > IN_PREDICATE_LIMIT {
-            // skip evaluating the predicate if the number of values is too big
-            return self.select_all_rows();
-        }
         self.calc_row_selection(
             field_id,
             |min, max, nulls| {
@@ -985,29 +979,12 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
                     return Ok(false);
                 }
 
-                match (min, max) {
-                    (Some(min), Some(max))
-                        if literals
-                            .iter()
-                            .all(|datum| datum.lt(&min) || datum.gt(&max)) =>
-                    {
-                        // if all values are outside the bounds, no rows can match
-                        return Ok(false);
-                    }
-                    // `all(lt)` rather than `!any(ge)`, so that a bound that
-                    // can't be compared with the literals keeps the page.
-                    (Some(min), _) if literals.iter().all(|datum| datum.lt(&min)) => {
-                        // if no values are within the min bound, no rows can match
-                        return Ok(false);
-                    }
-                    (_, Some(max)) if literals.iter().all(|datum| datum.gt(&max)) => {
-                        // if no values are within the max bound, no rows can match
-                        return Ok(false);
-                    }
-                    _ => {}
-                }
-
-                Ok(true)
+                // if all values are outside the bounds, no rows can match
+                Ok(!super::set_outside_bounds(
+                    min.as_ref(),
+                    max.as_ref(),
+                    predicate,
+                ))
             },
             MissingColBehavior::CantMatch,
         )
@@ -1044,7 +1021,6 @@ mod tests {
     use parquet::file::metadata::{ColumnIndexBuilder, PageIndexPolicy, ParquetMetaData};
     use parquet::file::page_index::column_index::ColumnIndexMetaData;
     use parquet::file::properties::WriterProperties;
-    use rand::Rng;
     use tempfile::NamedTempFile;
 
     use super::PageIndexEvaluator;
@@ -1949,17 +1925,13 @@ mod tests {
     }
 
     #[test]
-    fn eval_in_length_of_set_above_limit_all_rows() -> Result<()> {
-        let mut rng = rand::rng();
+    fn eval_in_many_values_some_rows() -> Result<()> {
         let (metadata, _temp_file) = create_test_parquet_file()?;
         let (page_index, row_group_metadata) = get_test_metadata(&metadata);
         let (iceberg_schema_ref, field_id_map) = build_iceberg_schema_and_field_map()?;
 
         let filter = Reference::new("col_float")
-            .is_in(
-                std::iter::repeat_with(|| Datum::float(rng.random_range(0.0_f32..10.0_f32)))
-                    .take(1000),
-            )
+            .is_in((0..1000).map(|i| Datum::float(i as f32 / 100.0)))
             .bind(iceberg_schema_ref.clone(), false)?;
 
         let result = PageIndexEvaluator::eval(
@@ -1970,7 +1942,12 @@ mod tests {
             iceberg_schema_ref.as_ref(),
         )?;
 
-        let expected = vec![RowSelector::select(4096)];
+        // Two pages have only nulls, the third is from 0 to 10, and the last from 10 to 20.
+        let expected = vec![
+            RowSelector::skip(2048),
+            RowSelector::select(1024),
+            RowSelector::skip(1024),
+        ];
 
         assert_eq!(result, expected);
 

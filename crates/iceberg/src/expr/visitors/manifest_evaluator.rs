@@ -103,7 +103,6 @@ impl<'a> ManifestFilterVisitor<'a> {
 
 const ROWS_MIGHT_MATCH: Result<bool> = Ok(true);
 const ROWS_CANNOT_MATCH: Result<bool> = Ok(false);
-const IN_PREDICATE_LIMIT: usize = 200;
 
 impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
     type T = bool;
@@ -405,19 +404,15 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
     fn r#in(
         &mut self,
         reference: &BoundReference,
-        literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        _literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
     ) -> Result<bool> {
         let field = self.field_summary_for_reference(reference);
         // A missing lower_bound covers all-null, all-NaN, and mixed null+NaN
         // summaries (Iceberg spec). Those cases prune here and never reach
-        // all_literals_outside_bounds.
+        // set_outside_bounds.
         if field.lower_bound.is_none() {
             return ROWS_CANNOT_MATCH;
-        }
-
-        if literals.len() > IN_PREDICATE_LIMIT {
-            return ROWS_MIGHT_MATCH;
         }
 
         let lower_bound = field.lower_bound.as_ref().map(|bound| {
@@ -427,8 +422,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
             ManifestFilterVisitor::bytes_to_datum(bound, reference.field().field_type.as_ref())
         });
 
-        if super::all_literals_outside_bounds(lower_bound.as_ref(), upper_bound.as_ref(), literals)
-        {
+        if super::set_outside_bounds(lower_bound.as_ref(), upper_bound.as_ref(), predicate) {
             return ROWS_CANNOT_MATCH;
         }
 

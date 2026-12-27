@@ -2887,6 +2887,7 @@ name = "iceberg"
 version = "0.10.1"
 dependencies = [
  "aes-gcm",
+ "ahash",
  "anyhow",
  "apache-avro",
  "array-init",

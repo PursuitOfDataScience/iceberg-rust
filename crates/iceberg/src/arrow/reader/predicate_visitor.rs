@@ -24,25 +24,29 @@ use std::sync::Arc;
 
 use arrow_arith::boolean::{and, and_kleene, is_not_null, is_null, not, or, or_kleene};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::types::{Decimal128Type, Float32Type, Float64Type, Int32Type, Int64Type};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Datum as ArrowDatum, RecordBatch, Scalar, StructArray,
 };
 use arrow_buffer::BooleanBuffer;
-use arrow_cast::cast::{CastOptions, cast_with_options};
+use arrow_cast::cast::{CastOptions, cast, cast_with_options};
 use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
 use arrow_schema::{ArrowError, DataType};
 use arrow_select::nullif::nullif;
 use arrow_string::like::starts_with;
 use fnv::FnvHashSet;
+use once_cell::unsync::OnceCell;
 
 use super::row_filter::missing_field_values;
 use crate::arrow::get_arrow_datum;
 use crate::error::{Result, invalid_data};
+use crate::expr::set::SetIndex;
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
 use crate::expr::visitors::expression_evaluator::ExpressionEvaluatorVisitor;
-use crate::expr::{BoundPredicate, BoundReference};
-use crate::spec::{Datum, Literal, NestedFieldRef, PartitionSpec, Schema, Struct, Type};
+use crate::expr::{BoundPredicate, BoundReference, SetExpression};
+use crate::spec::{
+    Datum, Literal, NestedFieldRef, PartitionSpec, PrimitiveType, Schema, Struct, Type,
+};
 
 /// A visitor to collect field ids from bound predicates.
 pub(super) struct CollectFieldIdVisitor {
@@ -471,6 +475,73 @@ impl PredicateConverter<'_> {
         }
     }
 
+    /// `IN`, and `NOT IN` where `negated`.
+    fn set_predicate(
+        &mut self,
+        reference: &BoundReference,
+        predicate: &BoundPredicate,
+        negated: bool,
+    ) -> Result<Box<PredicateResult>> {
+        let Some(path) = self.bound_reference(reference)? else {
+            // A missing column, treating it as null.
+            return if negated {
+                self.build_always_true()
+            } else {
+                self.build_always_false()
+            };
+        };
+        let BoundPredicate::Set(set) = predicate else {
+            unreachable!("set visitor receives a set predicate")
+        };
+        // From this many values on, looking a row up takes less time than comparing it with
+        // every value, as measured for `string`, `int` and `long`.
+        let many = match reference.field().field_type.as_primitive_type() {
+            Some(
+                PrimitiveType::String
+                | PrimitiveType::Uuid
+                | PrimitiveType::Fixed(_)
+                | PrimitiveType::Binary,
+            ) => 4,
+            Some(PrimitiveType::Int | PrimitiveType::Date | PrimitiveType::Float) => 8,
+            _ => 16,
+        };
+        let look_up = set.literals().len() >= many && set.index().is_some();
+        let set = set.clone();
+        let arrow_literals = move |set: &SetExpression<BoundReference>| {
+            set.literals()
+                .iter()
+                .map(get_arrow_datum)
+                .collect::<Result<Vec<_>>>()
+        };
+        let scalars = if look_up {
+            OnceCell::new()
+        } else {
+            OnceCell::with_value(arrow_literals(&set)?)
+        };
+        Ok(Box::new(move |batch| {
+            let column = project_column(&batch, &path)?;
+            if look_up
+                && let Some(index) = set.index()
+                && let Some(result) = probe_set(index, &set, &column, negated)?
+            {
+                return Ok(result);
+            }
+            let scalars = scalars
+                .get_or_try_init(|| arrow_literals(&set))
+                .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+            let mut acc = constant_bool_array(negated, batch.num_rows());
+            for scalar in scalars {
+                let scalar = try_cast_literal(scalar, column.data_type())?;
+                acc = if negated {
+                    and(&acc, &neq(&column, scalar.as_ref())?)?
+                } else {
+                    or(&acc, &eq(&column, scalar.as_ref())?)?
+                };
+            }
+            Ok(acc)
+        }))
+    }
+
     /// Build an Arrow predicate that always returns true.
     fn build_always_true(&self) -> Result<Box<PredicateResult>> {
         Ok(Box::new(|batch| {
@@ -569,6 +640,71 @@ pub(super) fn project_column(
     }
 
     Ok(current)
+}
+
+/// Looks up which values of a column are in the set. A null stays null, as when it is compared.
+/// Returns `None` for a column that has its values in another form than the set's.
+fn probe_set(
+    index: &SetIndex,
+    set: &SetExpression<BoundReference>,
+    column: &ArrayRef,
+    negated: bool,
+) -> std::result::Result<Option<BooleanArray>, ArrowError> {
+    macro_rules! probe {
+        ($keys:ident, $column:expr) => {
+            BooleanArray::from_unary($column, |value| $keys.contains(value) ^ negated)
+        };
+        ($keys:ident, $column:expr, $value:ident => $key:expr) => {
+            BooleanArray::from_unary($column, |$value| $keys.contains(&$key) ^ negated)
+        };
+    }
+
+    let data_type = column.data_type();
+    let found = match (index, data_type) {
+        (SetIndex::String(keys), DataType::Utf8) => probe!(keys, column.as_string::<i32>()),
+        (SetIndex::String(keys), DataType::LargeUtf8) => probe!(keys, column.as_string::<i64>()),
+        (SetIndex::String(keys), DataType::Utf8View) => probe!(keys, column.as_string_view()),
+        (SetIndex::Binary(keys), DataType::FixedSizeBinary(_)) => {
+            probe!(keys, column.as_fixed_size_binary())
+        }
+        (SetIndex::Binary(keys), DataType::Binary) => probe!(keys, column.as_binary::<i32>()),
+        (SetIndex::Binary(keys), DataType::LargeBinary) => probe!(keys, column.as_binary::<i64>()),
+        (SetIndex::Binary(keys), DataType::BinaryView) => probe!(keys, column.as_binary_view()),
+        (SetIndex::String(_) | SetIndex::Binary(_), _) => return Ok(None),
+        _ => {
+            // Numbers mean the same only in the same type: the unit of a timestamp and the
+            // scale of a decimal are part of it.
+            let Some(literal) = set.literals().iter().next() else {
+                return Ok(None);
+            };
+            let literal =
+                get_arrow_datum(literal).map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
+            if literal.get().0.data_type() != data_type {
+                return Ok(None);
+            }
+            match index {
+                SetIndex::Int(keys) => {
+                    let column = cast(column, &DataType::Int32)?;
+                    probe!(keys, column.as_primitive::<Int32Type>(), value => value)
+                }
+                SetIndex::Long(keys) => {
+                    let column = cast(column, &DataType::Int64)?;
+                    probe!(keys, column.as_primitive::<Int64Type>(), value => value)
+                }
+                SetIndex::Float(keys) => {
+                    probe!(keys, column.as_primitive::<Float32Type>(), value => value.to_bits())
+                }
+                SetIndex::Double(keys) => {
+                    probe!(keys, column.as_primitive::<Float64Type>(), value => value.to_bits())
+                }
+                SetIndex::Decimal(keys) => {
+                    probe!(keys, column.as_primitive::<Decimal128Type>(), value => value)
+                }
+                SetIndex::String(_) | SetIndex::Binary(_) => unreachable!("matched above"),
+            }
+        }
+    };
+    Ok(Some(found))
 }
 
 fn compute_is_nan(array: &ArrayRef) -> std::result::Result<BooleanArray, ArrowError> {
@@ -874,60 +1010,19 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
     fn r#in(
         &mut self,
         reference: &BoundReference,
-        literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        _literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(path) = self.bound_reference(reference)? {
-            let arrow_literals = literals
-                .iter()
-                .map(get_arrow_datum)
-                .collect::<Result<Vec<_>>>()?;
-
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native is_in kernel
-                let left = project_column(&batch, &path)?;
-
-                let mut acc = constant_bool_array(false, batch.num_rows());
-                for literal in &arrow_literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = or(&acc, &eq(&left, literal.as_ref())?)?
-                }
-
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_false()
-        }
+        self.set_predicate(reference, predicate, false)
     }
 
     fn not_in(
         &mut self,
         reference: &BoundReference,
-        literals: &FnvHashSet<Datum>,
-        _predicate: &BoundPredicate,
+        _literals: &FnvHashSet<Datum>,
+        predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(path) = self.bound_reference(reference)? {
-            let arrow_literals = literals
-                .iter()
-                .map(get_arrow_datum)
-                .collect::<Result<Vec<_>>>()?;
-
-            Ok(Box::new(move |batch| {
-                // update this if arrow ever adds a native not_in kernel
-                let left = project_column(&batch, &path)?;
-                let mut acc = constant_bool_array(true, batch.num_rows());
-                for literal in &arrow_literals {
-                    let literal = try_cast_literal(literal, left.data_type())?;
-                    acc = and(&acc, &neq(&left, literal.as_ref())?)?
-                }
-
-                Ok(acc)
-            }))
-        } else {
-            // A missing column, treating it as null.
-            self.build_always_true()
-        }
+        self.set_predicate(reference, predicate, true)
     }
 }
 
@@ -965,13 +1060,16 @@ mod tests {
     use parquet::schema::types::SchemaDescriptor;
 
     use super::{
-        CollectFieldIdVisitor, PredicateConverter, constant_bool_array, residual_for_missing_fields,
+        CollectFieldIdVisitor, PredicateConverter, constant_bool_array, probe_set,
+        residual_for_missing_fields,
     };
     use crate::ErrorKind;
+    use crate::arrow::get_arrow_datum;
     use crate::arrow::reader::projection::build_field_id_map;
     use crate::expr::visitors::bound_predicate_visitor::visit;
     use crate::expr::{
-        Bind, BoundPredicate, Predicate, PredicateOperator, Reference, SetExpression,
+        Bind, BoundPredicate, BoundReference, Predicate, PredicateOperator, Reference,
+        SetExpression,
     };
     use crate::spec::{
         Datum, Literal, NestedField, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema,
@@ -1112,6 +1210,228 @@ mod tests {
 
         let mut predicate_fn = visit(&mut converter, &bound).unwrap();
         predicate_fn(batch)
+    }
+
+    fn key_schema(ty: PrimitiveType) -> SchemaRef {
+        Arc::new(
+            Schema::builder()
+                .with_fields([NestedField::optional(1, "key", Type::Primitive(ty)).into()])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn check_set_filter(
+        column: ArrayRef,
+        ty: PrimitiveType,
+        literals: Vec<Datum>,
+        message_type: &str,
+    ) {
+        let schema = key_schema(ty);
+        let batch = RecordBatch::try_from_iter([("key", column)])
+            .unwrap()
+            .slice(1, 4);
+        let key = Reference::new("key");
+        let matches = [Some(true), None, Some(false), Some(true)];
+        assert_eq!(
+            apply_predicate_to_batch(
+                key.clone().is_in(literals.clone()),
+                schema.clone(),
+                message_type,
+                batch.clone()
+            )
+            .unwrap(),
+            BooleanArray::from_iter(matches)
+        );
+        assert_eq!(
+            apply_predicate_to_batch(key.is_not_in(literals), schema, message_type, batch).unwrap(),
+            BooleanArray::from_iter(matches.map(|v| v.map(|matched| !matched)))
+        );
+    }
+
+    #[test]
+    fn integer_set_filters_preserve_nulls_and_physical_casts() {
+        use arrow_array::{Int32Array, Int64Array};
+
+        let int_file = "message file { optional int32 key = 1; }";
+        let long_file = "message file { optional int64 key = 1; }";
+        let values = [Some(-1), Some(0), None, Some(-1), Some(63)];
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter(values));
+        check_set_filter(
+            ints.clone(),
+            PrimitiveType::Int,
+            (0..64).map(Datum::int).collect(),
+            int_file,
+        );
+        let longs: ArrayRef = Arc::new(Int64Array::from_iter(values.map(|v| v.map(i64::from))));
+        check_set_filter(
+            longs,
+            PrimitiveType::Long,
+            (0..64).map(Datum::long).collect(),
+            long_file,
+        );
+        // An older file can still contain Int32 after the table column is promoted.
+        check_set_filter(
+            ints,
+            PrimitiveType::Long,
+            (0..64).map(Datum::long).collect(),
+            int_file,
+        );
+    }
+
+    #[test]
+    fn string_set_filters_match_across_arrow_encodings() {
+        use arrow_array::StringArray;
+        use arrow_cast::cast::cast;
+
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![
+            None,
+            Some(""),
+            None,
+            Some("another long string"),
+            Some("a long string outside the view"),
+        ]));
+        let literals = (0..64)
+            .map(|i| Datum::string(i.to_string()))
+            .chain([
+                Datum::string(""),
+                Datum::string("a long string outside the view"),
+            ])
+            .collect::<Vec<_>>();
+        for ty in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            check_set_filter(
+                cast(&strings, &ty).unwrap(),
+                PrimitiveType::String,
+                literals.clone(),
+                "message file { optional binary key (STRING) = 1; }",
+            );
+        }
+    }
+
+    /// For every type that has an index: a value is found, another is not, and a null stays
+    /// null, whether the values are few and compared or many and looked up.
+    #[test]
+    fn set_filters_work_on_every_type() {
+        use arrow_array::new_null_array;
+        use arrow_select::concat::concat;
+        use uuid::Uuid;
+
+        type MakeDatum = fn(i64) -> Datum;
+        let cases: Vec<(PrimitiveType, MakeDatum)> = vec![
+            (PrimitiveType::Int, |v| Datum::int(v as i32)),
+            (PrimitiveType::Long, Datum::long),
+            (PrimitiveType::Float, |v| Datum::float(v as f32 / 4.0)),
+            (PrimitiveType::Double, |v| Datum::double(v as f64 / 4.0)),
+            (PrimitiveType::Date, |v| Datum::date(v as i32)),
+            (PrimitiveType::Time, |v| Datum::time_micros(v).unwrap()),
+            (PrimitiveType::Timestamp, Datum::timestamp_micros),
+            (PrimitiveType::Timestamptz, Datum::timestamptz_micros),
+            (PrimitiveType::TimestampNs, Datum::timestamp_nanos),
+            (PrimitiveType::TimestamptzNs, Datum::timestamptz_nanos),
+            (
+                PrimitiveType::Decimal {
+                    precision: 20,
+                    scale: 2,
+                },
+                |v| Datum::decimal_from_mantissa(v.into(), 20, 2).unwrap(),
+            ),
+            (PrimitiveType::String, |v| Datum::string(v.to_string())),
+            (PrimitiveType::Uuid, |v| {
+                Datum::uuid(Uuid::from_u128(v as u128))
+            }),
+            (PrimitiveType::Fixed(8), |v| Datum::fixed(v.to_be_bytes())),
+            (PrimitiveType::Binary, |v| Datum::binary(v.to_be_bytes())),
+        ];
+        let array = |datum: Datum| get_arrow_datum(&datum).unwrap().get().0.slice(0, 1);
+        for (ty, datum) in cases {
+            let one = array(datum(1));
+            let null = new_null_array(one.data_type(), 1);
+            let column = concat(&[&array(datum(9)), &one, &null, &array(datum(77)), &one]).unwrap();
+            for n in [3, 50] {
+                let literals: Vec<Datum> = (0..n).map(datum).collect();
+                check_set_filter(
+                    column.clone(),
+                    ty.clone(),
+                    literals.clone(),
+                    "message file { optional int64 key = 1; }",
+                );
+                let set = bound_set(ty.clone(), literals);
+                let found = probe_set(set.index().unwrap(), &set, &column, false).unwrap();
+                assert!(found.is_some(), "a column of {ty} is not looked up");
+            }
+        }
+    }
+
+    fn bound_set(ty: PrimitiveType, literals: Vec<Datum>) -> SetExpression<BoundReference> {
+        let predicate = Reference::new("key").is_in(literals);
+        match predicate.bind(key_schema(ty), true).unwrap() {
+            BoundPredicate::Set(set) => set,
+            other => panic!("expected a bound set predicate, not {other}"),
+        }
+    }
+
+    /// The same number of another unit, scale or width is another value, so such a column is
+    /// left to the comparison, which converts the values first.
+    #[test]
+    fn set_index_leaves_columns_of_other_types_alone() {
+        use arrow_array::{
+            Decimal128Array, Int32Array, TimestampMicrosecondArray, TimestampNanosecondArray,
+        };
+
+        let found = |ty, datum: fn(i64) -> Datum, column: ArrayRef| {
+            let set = bound_set(ty, (0..50).map(datum).collect());
+            probe_set(set.index().unwrap(), &set, &column, false).unwrap()
+        };
+        let decimals = Decimal128Array::from(vec![1]);
+        let of_scale = |scale| -> ArrayRef {
+            Arc::new(
+                decimals
+                    .clone()
+                    .with_precision_and_scale(20, scale)
+                    .unwrap(),
+            )
+        };
+        let decimal = PrimitiveType::Decimal {
+            precision: 20,
+            scale: 2,
+        };
+        let make_decimal = |v: i64| Datum::decimal_from_mantissa(v.into(), 20, 2).unwrap();
+        let yes = Some(BooleanArray::from(vec![true]));
+        assert_eq!(found(decimal.clone(), make_decimal, of_scale(2)), yes);
+        assert_eq!(found(decimal, make_decimal, of_scale(3)), None);
+
+        let micros: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![1]));
+        let nanos: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![1]));
+        let (micro, nano) = (PrimitiveType::Timestamp, PrimitiveType::TimestampNs);
+        assert_eq!(
+            found(micro.clone(), Datum::timestamp_micros, micros.clone()),
+            yes
+        );
+        assert_eq!(found(micro, Datum::timestamp_micros, nanos), None);
+        assert_eq!(found(nano, Datum::timestamp_nanos, micros), None);
+
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        assert_eq!(found(PrimitiveType::Long, Datum::long, ints), None);
+    }
+
+    /// Bits decide, as they do in arrow's comparison: the two zeros differ, and NaN is one.
+    #[test]
+    fn set_index_compares_floats_by_their_bits() {
+        use arrow_array::Float64Array;
+
+        let column: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0, f64::NAN, 1.0]));
+        let mut literals: Vec<Datum> = (1..50).map(|v| Datum::double(v as f64)).collect();
+        literals.push(Datum::double(-0.0));
+        let compared = |literals: &[Datum]| {
+            let set = bound_set(PrimitiveType::Double, literals.to_vec());
+            probe_set(set.index().unwrap(), &set, &column, false)
+                .unwrap()
+                .unwrap()
+        };
+        let expected = |values: [bool; 4]| BooleanArray::from(values.to_vec());
+        assert_eq!(compared(&literals), expected([false, true, false, true]));
+        literals.push(Datum::double(f64::NAN));
+        assert_eq!(compared(&literals), expected([false, true, true, true]));
     }
 
     #[test]
