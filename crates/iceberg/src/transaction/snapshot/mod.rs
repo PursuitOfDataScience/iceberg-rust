@@ -29,24 +29,26 @@
 #[allow(dead_code)]
 pub(crate) mod manifest_filter;
 #[allow(dead_code)]
+pub(crate) mod manifest_merge;
+#[allow(dead_code)]
 pub(crate) mod merging;
 pub(crate) mod simple;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
+use futures::stream::{BoxStream, FuturesUnordered};
+use futures::{StreamExt, TryStreamExt};
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
 use crate::spec::{
-    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
-    ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
-    Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, Manifest, ManifestContentType,
+    ManifestEntry, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter,
+    ManifestWriterBuilder, Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference,
+    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties,
+    set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -203,6 +205,29 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
         })
         .cloned()
         .collect())
+}
+
+/// How many manifests are read at the same time.
+const MANIFEST_READS: usize = 32;
+
+/// Reads `manifests`, several at the same time, and yields them in their order.
+pub(crate) fn read_manifests<'a>(
+    table: &Table,
+    manifests: impl IntoIterator<Item = &'a ManifestFile>,
+) -> BoxStream<'static, Result<Arc<Manifest>>> {
+    let runtime = table.runtime().clone();
+    let reader = Arc::new(table.manifest_reader());
+    let manifests: Vec<ManifestFile> = manifests.into_iter().cloned().collect();
+    futures::stream::iter(manifests)
+        .map(move |manifest| {
+            let reader = reader.clone();
+            runtime
+                .io()
+                .spawn(async move { reader.read(&manifest).await })
+        })
+        .buffered(MANIFEST_READS)
+        .map(|read| read?)
+        .boxed()
 }
 
 /// What one attempt writes metadata files against: the table the attempt
