@@ -31,6 +31,7 @@ use parquet::basic::{ConvertedType, LogicalType, TimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::predicate_visitor::{field_path, project_column};
 use super::{ArrowReader, CollectFieldIdVisitor, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
@@ -145,15 +146,6 @@ impl ArrowReader {
                 .map(|(_, id, _)| field_id_map.get(id).copied())
                 .collect();
 
-            // The probe reads each key column as a root column of the filter batch.
-            for ((name, _, _), leaf) in set.fields.iter().zip(&leaf_indices) {
-                if leaf.is_some_and(|idx| parquet_schema.get_column_root(idx).is_group()) {
-                    return Err(invalid_data!(
-                        "Equality delete key column `{name}` isn't a root column in Parquet schema."
-                    ));
-                }
-            }
-
             // The probe key with the value of every column this file does not store filled in.
             // Columns the file stores stay `None` here and are set per row.
             let constant_key = EqDeleteKey(
@@ -192,12 +184,28 @@ impl ArrowReader {
                 continue;
             }
 
-            // Position of each key column within the projected batch (parquet-rs presents the
-            // masked leaves in ascending leaf-index order).
-            let batch_positions: Vec<Option<usize>> = leaf_indices
+            // The delete keys were read in the table schema's types, so the probe converts the
+            // key columns to it the same way.
+            let filter_schema = filter_schema(schema, &stored_ids)?;
+
+            // Where each key column is in the filter batch: its names from the top-level field
+            // down. A field inside a struct reads as null where the struct is null, in the data
+            // and in the delete file.
+            let batch_paths: Vec<Option<Vec<String>>> = set
+                .fields
                 .iter()
-                .map(|leaf| leaf.and_then(|idx| column_indices.binary_search(&idx).ok()))
-                .collect();
+                .zip(&leaf_indices)
+                .map(|((name, id, _), leaf)| {
+                    leaf.map(|_| {
+                        field_path(filter_schema.as_struct().fields(), *id).ok_or_else(|| {
+                            invalid_data!(
+                                "Equality delete key column `{name}` is not in the filter schema."
+                            )
+                        })
+                    })
+                    .transpose()
+                })
+                .collect::<Result<_>>()?;
 
             let key_types: Vec<PrimitiveType> = set
                 .fields
@@ -212,13 +220,14 @@ impl ArrowReader {
                 .collect::<Result<_>>()?;
             let set = set.clone();
 
-            // The delete keys were read in the table schema's types, so the probe converts the
-            // key columns to it the same way.
-            let mut transformer = RecordBatchTransformerBuilder::new(
-                Arc::new(filter_schema(schema, &stored_ids)?),
-                &stored_ids,
-            )
-            .build();
+            let root_ids: Vec<i32> = filter_schema
+                .as_struct()
+                .fields()
+                .iter()
+                .map(|f| f.id)
+                .collect();
+            let mut transformer =
+                RecordBatchTransformerBuilder::new(Arc::new(filter_schema), &root_ids).build();
 
             let predicate_func =
                 move |batch: RecordBatch| -> std::result::Result<BooleanArray, ArrowError> {
@@ -231,13 +240,13 @@ impl ArrowReader {
                         Vec::with_capacity(key_types.len());
                     for (i, key_type) in key_types.iter().enumerate() {
                         // A column missing from this file; its value is in `constant_key`.
-                        let Some(pos) = batch_positions[i] else {
+                        let Some(path) = &batch_paths[i] else {
                             columns.push(None);
                             continue;
                         };
                         columns.push(Some(
                             arrow_primitive_to_literal(
-                                batch.column(pos),
+                                &project_column(&batch, path)?,
                                 &Type::Primitive(key_type.clone()),
                             )
                             .map_err(|e| ArrowError::ComputeError(e.to_string()))?,
@@ -560,7 +569,6 @@ mod tests {
 
     use super::filter_schema;
     use crate::Runtime;
-    use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteKeySet, EqDeleteSet};
     use crate::arrow::{
         ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions, ParquetReadOptions,
     };
@@ -3884,28 +3892,100 @@ mod tests {
         assert_eq!(eqd_collect_i64(&result, 0), vec![1, 2, 3]);
     }
 
-    #[test]
-    fn test_eq_delete_on_nested_key_column_is_rejected() {
-        let message = "message schema { OPTIONAL group s = 2 { OPTIONAL INT64 f = 3; } }";
-        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()));
-        let set = Arc::new(EqDeleteSet {
-            keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(7))])]),
-            fields: vec![("s.f".to_string(), 3, Type::Primitive(PrimitiveType::Long))],
-        });
+    /// Two keys inside one struct and one beside it, given in another order than the file has
+    /// them in. A row whose struct is null has a null key, and so has the delete for it.
+    #[tokio::test]
+    async fn test_eq_delete_on_several_nested_key_columns() {
+        use arrow_array::StructArray;
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::Fields;
 
-        let result = ArrowReader::build_equality_delete_predicates(
-            &[set],
-            &parquet_schema,
-            &Arc::new(ArrowSchema::empty()),
-            false,
-            &Schema::builder().build().unwrap(),
-            None,
-            None,
+        use crate::spec::StructType;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(3, "a", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                            NestedField::required(4, "b", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
         );
-
-        let err = result.err().expect("a nested key column is rejected");
-        assert_eq!(err.kind(), crate::ErrorKind::DataInvalid);
-        assert!(err.to_string().contains("`s.f`"), "{err}");
+        let dir = TempDir::new().unwrap();
+        let loc = dir.path().to_str().unwrap();
+        let inner = Fields::from(vec![
+            eqd_field("a", DataType::Int32, 3, true),
+            eqd_field("b", DataType::Int32, 4, false),
+        ]);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            eqd_field("id", DataType::Int32, 1, false),
+            eqd_field("s", DataType::Struct(inner.clone()), 2, true),
+        ]));
+        let rows = |ids: Vec<i32>, a: Vec<Option<i32>>, b: Vec<i32>, there: Vec<bool>| {
+            vec![
+                Arc::new(Int32Array::from(ids)) as ArrayRef,
+                Arc::new(StructArray::new(
+                    inner.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(a)) as ArrayRef,
+                        Arc::new(Int32Array::from(b)) as ArrayRef,
+                    ],
+                    Some(NullBuffer::from(there)),
+                )) as ArrayRef,
+            ]
+        };
+        let data_path = format!("{loc}/data.parquet");
+        eqd_write(
+            &data_path,
+            arrow_schema.clone(),
+            rows(
+                vec![1, 2, 3, 4, 5, 6],
+                vec![Some(1), Some(2), None, Some(0), Some(2), None],
+                vec![1, 1, 1, 0, 2, 0],
+                vec![true, true, true, false, true, false],
+            ),
+        );
+        let del_path = format!("{loc}/eq-del.parquet");
+        eqd_write(
+            &del_path,
+            arrow_schema,
+            rows(
+                vec![1, 2, 4, 3],
+                vec![Some(1), Some(2), Some(9), None],
+                vec![1, 2, 9, 1],
+                vec![true, true, false, true],
+            ),
+        );
+        let left = |ids: Vec<i32>| {
+            let (data_path, del_path, schema) = (&data_path, &del_path, schema.clone());
+            async move {
+                let deletes = vec![eqd_delete_file(del_path, ids)];
+                let batches = eqd_read(data_path, schema, vec![1], deletes).await;
+                batches
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(0)
+                            .as_primitive::<arrow_array::types::Int32Type>()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<i32>>()
+            }
+        };
+        // (b, a) is one of (1, 1), (2, 2), (null, null) and (1, null).
+        assert_eq!(left(vec![4, 3]).await, vec![2]);
+        // (b, id) is one of (1, 1), (2, 2), (null, 4) and (1, 3).
+        assert_eq!(left(vec![4, 1]).await, vec![2, 5, 6]);
     }
 
     // Bloom filter pushdown: on-vs-off equivalence
