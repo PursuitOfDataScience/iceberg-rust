@@ -19,12 +19,16 @@
 
 use std::collections::{HashMap, HashSet};
 
+use futures::TryStreamExt;
 use typed_builder::TypedBuilder;
 
-use super::{AttemptContext, new_manifest_writer};
+use super::{AttemptContext, new_manifest_writer, read_manifests};
 use crate::error::{Result, invalid_data};
 use crate::io::object_cache::ManifestKey;
-use crate::spec::{DataFile, DataFileFormat, FormatVersion, ManifestContentType, ManifestFile};
+use crate::spec::{
+    DataFile, DataFileFormat, FormatVersion, Manifest, ManifestContentType, ManifestFile,
+};
+use crate::{Error, ErrorKind};
 
 /// Identifies one entry to mark as `Deleted`, a data file or a delete file.
 ///
@@ -212,12 +216,26 @@ impl ManifestFilterManager {
         let mut out = Vec::with_capacity(manifests.len());
         let mut removed_files: Vec<DataFile> = Vec::new();
 
-        // TODO: every manifest of this content type is read, one at a time.
-        // Skip manifests with no live files and prune by partition summary
-        // before reading, as Java's ManifestFilterManager does, and read the
-        // rest concurrently as `validate_files_not_live` does.
-        for source in manifests {
-            if source.content != self.content {
+        // TODO: also prune by partition summary, as Java's
+        // ManifestFilterManager does.
+        let may_have_the_files = |source: &ManifestFile| {
+            source.content == self.content
+                && (source.has_added_files() || source.has_existing_files())
+        };
+        let mut sources = HashSet::new();
+        let unread: Vec<&ManifestFile> = manifests
+            .iter()
+            .filter(|source| may_have_the_files(source))
+            .filter(|source| {
+                let key = ManifestKey::new(source);
+                !self.filtered.contains_key(&key) && sources.insert(key)
+            })
+            .collect();
+        // Yields what the loop below asks for, in the same order.
+        let mut read = read_manifests(ctx.table, unread);
+        let relevant: Vec<bool> = manifests.iter().map(may_have_the_files).collect();
+        for (source, relevant) in manifests.into_iter().zip(relevant) {
+            if !relevant {
                 out.push(source);
                 continue;
             }
@@ -226,7 +244,10 @@ impl ManifestFilterManager {
             let result = match self.filtered.get(&key) {
                 Some(cached) => cached.clone(),
                 None => {
-                    let result = self.rewrite(ctx, &source, &to_remove).await?;
+                    let manifest = read.try_next().await?.ok_or_else(|| {
+                        Error::new(ErrorKind::Unexpected, "A manifest was not read")
+                    })?;
+                    let result = self.rewrite(ctx, &source, &manifest, &to_remove).await?;
                     self.filtered.insert(key, result.clone());
                     result
                 }
@@ -261,8 +282,9 @@ impl ManifestFilterManager {
             .build())
     }
 
-    /// Reads `source` and, if it references any file to remove, writes a copy
-    /// with those entries marked `Deleted` and the rest `Existing`.
+    /// If `source`, which was read as `manifest`, references any file to
+    /// remove, writes a copy with those entries marked `Deleted` and the rest
+    /// `Existing`.
     ///
     /// An entry that cannot be identified (a blob range on a non-Puffin file)
     /// is invalid manifest metadata and fails the attempt.
@@ -270,10 +292,9 @@ impl ManifestFilterManager {
         &self,
         ctx: &mut AttemptContext<'_>,
         source: &ManifestFile,
+        manifest: &Manifest,
         to_remove: &HashSet<RemovedFileIdentity>,
     ) -> Result<FilteredManifest> {
-        let manifest = ctx.table.manifest_reader().read(source).await?;
-
         let mut removed_files: Vec<DataFile> = Vec::new();
         for entry in manifest.entries() {
             if entry.is_alive() && self.removes(to_remove, entry.data_file())? {
