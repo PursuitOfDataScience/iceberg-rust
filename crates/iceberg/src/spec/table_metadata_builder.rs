@@ -835,7 +835,8 @@ impl TableMetadataBuilder {
     /// Validate partition field names against schema field names across all historical schemas.
     ///
     /// A partition field may share its name with a field of the current schema only if that field
-    /// is its source, whatever its transform, as Java's `PartitionSpec.Builder.add` allows.
+    /// is its source, whatever its transform, as Java's `PartitionSpec.Builder.add` allows. A void
+    /// field whose source column was dropped takes no name.
     ///
     /// # Errors
     /// - Partition field name conflicts with a schema field that is not its source.
@@ -858,6 +859,7 @@ impl TableMetadataBuilder {
             // If name exists in schemas, validate against current schema rules
             if let Some(schema_field) = current_schema.field_by_name(partition_field.name())
                 && schema_field.id != partition_field.source_id()?
+                && !partition_field.is_void_without_source(current_schema)
             {
                 return Err(invalid_data!(
                     "Cannot create partition sourced from different field in schema. \
@@ -3993,6 +3995,65 @@ mod tests {
                 NestedField::optional(1000, "cat", PrimitiveType::Unknown).into()
             ])
         );
+    }
+
+    #[test]
+    fn test_schema_evolution_allows_the_name_of_a_void_field_once_its_source_is_dropped() {
+        // As Iceberg Java 1.12.0 does: the void field stays in the default spec of a v1 table, and
+        // a new column can have its name.
+        let metadata: TableMetadata = serde_json::from_str(
+            &std::fs::read_to_string(
+                "testdata/table_metadata/TableMetadataV1VoidFieldDroppedSource.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut fields = metadata.current_schema().as_struct().fields().to_vec();
+        let id = metadata.last_column_id() + 1;
+        fields.push(NestedField::optional(id, "cat", Type::Primitive(PrimitiveType::Int)).into());
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let void = metadata.default_partition_spec().fields()[0].clone();
+        let field = |source_id, field_id, name: &str, transform| {
+            UnboundPartitionField::builder()
+                .source_ids(vec![source_id])
+                .field_id(field_id)
+                .name(name)
+                .transform(transform)
+                .build()
+                .unwrap()
+        };
+
+        let metadata = metadata
+            .into_builder(Some("/ns/t/metadata/00003.metadata.json".to_string()))
+            .add_current_schema(schema)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(
+            metadata.default_partition_spec().fields(),
+            std::slice::from_ref(&void)
+        );
+
+        // The table can be partitioned by another column, with the void field still there.
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_fields([
+                field(void.source_id, 1000, "cat", Transform::Void),
+                field(1, 1001, "bucket_1", Transform::Bucket(4)),
+            ])
+            .unwrap()
+            .build();
+        let metadata = metadata
+            .into_builder(Some("/ns/t/metadata/00004.metadata.json".to_string()))
+            .add_default_partition_spec(spec)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let names = metadata.default_partition_spec().fields().iter();
+        assert_eq!(names.map(|f| &f.name).collect::<Vec<_>>(), [
+            "cat", "bucket_1"
+        ]);
     }
 
     #[test]

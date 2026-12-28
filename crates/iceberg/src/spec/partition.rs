@@ -389,6 +389,15 @@ impl UnboundPartitionField {
         self.transform
     }
 
+    /// Whether this is a void field whose source column `schema` does not have any more.
+    pub(crate) fn is_void_without_source(&self, schema: &Schema) -> bool {
+        self.transform == Transform::Void
+            && self
+                .source_ids
+                .iter()
+                .all(|id| schema.field_by_id(*id).is_none())
+    }
+
     /// Return this field with the given partition field id assigned.
     pub fn with_field_id(self, field_id: i32) -> Self {
         Self {
@@ -822,17 +831,25 @@ impl PartitionSpecBuilder {
 
     /// Ensure that a partition field named like a column in the schema is sourced from that
     /// column, whatever its transform.
+    ///
+    /// A void field whose source column was dropped takes no name, as in Java: format version 1
+    /// cannot remove it from a spec, and a column of any name can be added to the table.
     fn check_name_is_of_source_column(
         field: &UnboundPartitionField,
         schema: &Schema,
     ) -> Result<()> {
+        let source_id = field.source_id()?;
         match schema.field_by_name(field.name.as_str()) {
-            Some(schema_field) if schema_field.id != field.source_id()? => Err(invalid_data!(
-                "Cannot create partition sourced from different field in schema. Field name '{}' has id `{}` in schema but partition source id is `{}`",
-                field.name,
-                schema_field.id,
-                field.source_id()?
-            )),
+            Some(schema_field)
+                if schema_field.id != source_id && !field.is_void_without_source(schema) =>
+            {
+                Err(invalid_data!(
+                    "Cannot create partition sourced from different field in schema. Field name '{}' has id `{}` in schema but partition source id is `{}`",
+                    field.name,
+                    schema_field.id,
+                    source_id
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -1814,6 +1831,30 @@ mod tests {
 
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("Field name 'id'"));
+    }
+
+    #[test]
+    fn test_bind_accepts_void_field_named_after_other_column_once_its_source_is_dropped() {
+        let named_id = |transform| UnboundPartitionSpec {
+            spec_id: Some(1),
+            fields: vec![UnboundPartitionField {
+                source_ids: vec![99],
+                field_id: Some(1000),
+                name: "id".to_string(),
+                transform,
+            }],
+        };
+
+        let spec = named_id(Transform::Void).bind(ts_schema()).unwrap();
+
+        assert_eq!(spec.fields(), &[PartitionField {
+            source_id: 99,
+            field_id: 1000,
+            name: "id".to_string(),
+            transform: Transform::Void,
+        }]);
+        let err = named_id(Transform::Identity).bind(ts_schema()).unwrap_err();
+        assert!(err.message().contains("Field name 'id'"), "{err}");
     }
 
     #[test]
