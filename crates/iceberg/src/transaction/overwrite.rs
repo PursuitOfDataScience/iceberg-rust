@@ -645,6 +645,46 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
     }
 
+    /// The manifest of `a` and `b` is written twice by one commit: without `b`, and then merged
+    /// with that of `c`. In no list between the two, it says itself where the rows of `a` begin.
+    #[tokio::test]
+    async fn test_files_keep_their_row_ids_when_their_manifest_is_filtered_and_merged() {
+        async fn first_row_ids(table: &Table) -> Vec<(String, Option<i64>)> {
+            let snapshot = table.metadata().current_snapshot().unwrap();
+            let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+            assert_eq!(list.entries().len(), 1);
+            let manifest = table.manifest_reader().read(&list.entries()[0]).await;
+            let manifest = manifest.unwrap();
+            let live = manifest.entries().iter().filter(|entry| entry.is_alive());
+            let mut ids: Vec<_> = live
+                .map(|e| (e.file_path().to_string(), e.data_file().first_row_id()))
+                .collect();
+            ids.sort();
+            ids
+        }
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let file = |name: &str, rows| data_file(&table, &format!("test/{name}.parquet"), rows);
+        let (a, b, c) = (file("a", 3), file("b", 4), file("c", 5));
+        let table = append(&catalog, &table, vec![b.clone(), a]).await;
+        assert_eq!(first_row_ids(&table).await, [
+            ("test/a.parquet".to_string(), Some(4)),
+            ("test/b.parquet".to_string(), Some(0)),
+        ]);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .overwrite()
+            .with_manifest_min_merge_count(1)
+            .add_data_files(vec![c])
+            .delete_data_files(vec![b]);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        assert_eq!(first_row_ids(&table).await, [
+            ("test/a.parquet".to_string(), Some(4)),
+            ("test/c.parquet".to_string(), Some(7)),
+        ]);
+    }
+
     #[tokio::test]
     async fn test_a_scan_of_what_snapshots_added() {
         async fn planned(table: &Table, snapshot_ids: &[i64]) -> Vec<String> {

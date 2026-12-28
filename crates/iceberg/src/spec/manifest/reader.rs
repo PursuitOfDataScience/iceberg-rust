@@ -23,7 +23,7 @@ use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
-use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
+use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile, ManifestMetadata};
 
 /// Reads a manifest file referenced by a manifest list entry, transparently
 /// decrypting it when the entry records key metadata and caching the result.
@@ -62,7 +62,31 @@ impl ManifestReader {
             .await
     }
 
+    /// Like [`ManifestReader::read`], for a manifest that no manifest list has yet, because the
+    /// commit that wrote it is still going on.
+    ///
+    /// It is the list that gives a manifest its `first_row_id`. Without one, `read` takes the
+    /// files for older than row lineage and clears their own `first_row_id`. Here they keep what
+    /// was written for them, so that it is still there in a manifest merged from this one.
+    pub(crate) async fn read_unlisted(
+        &self,
+        manifest_file: &ManifestFile,
+    ) -> Result<Arc<Manifest>> {
+        let (metadata, entries) = self.parse(manifest_file).await?;
+        Ok(Arc::new(Manifest::new(metadata, entries)))
+    }
+
     async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+        let (metadata, mut entries) = self.parse(manifest_file).await?;
+        self.assign_first_row_ids(manifest_file, &mut entries)?;
+        Ok(Manifest::new(metadata, entries))
+    }
+
+    /// Reads a manifest whose entries inherit everything but their `first_row_id`.
+    async fn parse(
+        &self,
+        manifest_file: &ManifestFile,
+    ) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -92,9 +116,7 @@ impl ManifestReader {
             entry.inherit_data(manifest_file);
         }
 
-        self.assign_first_row_ids(manifest_file, &mut entries)?;
-
-        Ok(Manifest::new(metadata, entries))
+        Ok((metadata, entries))
     }
 
     /// Assigns `first_row_id` to the live data-file entries, following the

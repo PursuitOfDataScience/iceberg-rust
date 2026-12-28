@@ -210,10 +210,12 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
 /// How many manifests are read at the same time.
 const MANIFEST_READS: usize = 32;
 
-/// Reads `manifests`, several at the same time, and yields them in their order.
+/// Reads `manifests`, several at the same time, and yields them in their order. Those that the
+/// snapshot `own` added are in no manifest list yet.
 pub(crate) fn read_manifests<'a>(
     table: &Table,
     manifests: impl IntoIterator<Item = &'a ManifestFile>,
+    own: i64,
 ) -> BoxStream<'static, Result<Arc<Manifest>>> {
     let runtime = table.runtime().clone();
     let reader = Arc::new(table.manifest_reader());
@@ -221,9 +223,13 @@ pub(crate) fn read_manifests<'a>(
     futures::stream::iter(manifests)
         .map(move |manifest| {
             let reader = reader.clone();
-            runtime
-                .io()
-                .spawn(async move { reader.read(&manifest).await })
+            runtime.io().spawn(async move {
+                if manifest.added_snapshot_id == own {
+                    reader.read_unlisted(&manifest).await
+                } else {
+                    reader.read(&manifest).await
+                }
+            })
         })
         .buffered(MANIFEST_READS)
         .map(|read| read?)

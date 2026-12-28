@@ -150,7 +150,7 @@ impl ManifestMergeManager {
             schema.clone(),
             spec.clone(),
         )?;
-        let mut manifests = read_manifests(ctx.table, bin);
+        let mut manifests = read_manifests(ctx.table, bin, ctx.snapshot_id);
         while let Some(manifest) = manifests.try_next().await? {
             for entry in manifest.entries() {
                 let own = entry.snapshot_id() == Some(ctx.snapshot_id);

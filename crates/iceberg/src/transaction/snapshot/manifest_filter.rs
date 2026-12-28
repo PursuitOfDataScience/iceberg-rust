@@ -232,7 +232,7 @@ impl ManifestFilterManager {
             })
             .collect();
         // Yields what the loop below asks for, in the same order.
-        let mut read = read_manifests(ctx.table, unread);
+        let mut read = read_manifests(ctx.table, unread, ctx.snapshot_id);
         let relevant: Vec<bool> = manifests.iter().map(may_have_the_files).collect();
         for (source, relevant) in manifests.into_iter().zip(relevant) {
             if !relevant {
