@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for the R package icebergr, from apache/iceberg-rust at 8fde49e2 (2026-12-24).
+// The history of the branch icebergr-0.4 says what was changed, and why:
+// https://github.com/PursuitOfDataScience/iceberg-rust
+
 //! This module contains predicate expressions.
 //! Predicate expressions are used to filter data, and evaluates to a boolean value. For example,
 //! `a > 10` is a predicate expression, and it evaluates to `true` if `a` is greater than `10`,

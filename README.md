@@ -19,6 +19,13 @@
 
 # Apache Iceberg™ Rust
 
+> **This is not a release of the Apache Software Foundation.** It is the branch
+> `icebergr-0.4` of a fork, made for the R package
+> [icebergr](https://github.com/PursuitOfDataScience/icebergr): apache/iceberg-rust at
+> `8fde49e2` (2026-12-24) with a number of commits on top. Each of them says where it
+> is from, and each source file that they change says so at its top. The project itself
+> is at [apache/iceberg-rust](https://github.com/apache/iceberg-rust).
+
 
 
 Rust implementation of [Apache Iceberg™](https://iceberg.apache.org/).

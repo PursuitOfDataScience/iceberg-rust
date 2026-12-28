@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for the R package icebergr, from apache/iceberg-rust at 8fde49e2 (2026-12-24).
+// The history of the branch icebergr-0.4 says what was changed, and why:
+// https://github.com/PursuitOfDataScience/iceberg-rust
+
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 

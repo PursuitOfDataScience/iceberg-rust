@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Added for the R package icebergr. It is not in apache/iceberg-rust at 8fde49e2 (2026-12-24).
+// The history of the branch icebergr-0.4 says where it is from:
+// https://github.com/PursuitOfDataScience/iceberg-rust
+
 //! The values of an `IN`, and what makes it quick to look one up among many.
 
 use std::cmp::Ordering;

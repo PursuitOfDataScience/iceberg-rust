@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for the R package icebergr, from apache/iceberg-rust at 8fde49e2 (2026-12-24).
+// The history of the branch icebergr-0.4 says what was changed, and why:
+// https://github.com/PursuitOfDataScience/iceberg-rust
+
 //! Predicate-driven row filtering for `ArrowReader`: constructing Arrow `RowFilter`s
 //! from Iceberg predicates, row-group selection based on column statistics, and
 //! row-selection via the Parquet page index. Also includes byte-range row-group
