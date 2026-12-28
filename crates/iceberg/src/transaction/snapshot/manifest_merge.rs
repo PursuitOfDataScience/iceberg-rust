@@ -31,7 +31,7 @@ use crate::error::{Result, invalid_data};
 use crate::io::object_cache::ManifestKey;
 use crate::spec::{
     DataFile, FormatVersion, ManifestContentType, ManifestFile, ManifestStatus, PartitionSpec,
-    Schema, SchemaRef, TableMetadata,
+    PartitionSpecRef, Schema, Transform,
 };
 
 /// Merges the manifests of one content type that a snapshot lists, as Java's
@@ -73,6 +73,13 @@ impl ManifestMergeManager {
     /// manifests. A bin of several manifests is merged into one, except the
     /// bin of the first manifest while it has fewer manifests than the minimum
     /// count.
+    ///
+    /// Unlike in Java, the manifests of a spec stay as they are once the table
+    /// has dropped a source column of it. A merged manifest is written under the
+    /// current schema, which cannot say what type the values of that partition
+    /// field have, and Java writes null for them; no older schema need fit
+    /// either, as another column may have been promoted since. No file is added
+    /// to such a spec, so its manifests do not become more.
     pub(crate) async fn merge(
         &mut self,
         ctx: &mut AttemptContext<'_>,
@@ -106,8 +113,19 @@ impl ManifestMergeManager {
                 .push(manifest);
         }
 
+        let metadata = ctx.table.metadata_ref();
         let mut out = Vec::new();
         for (Reverse(spec_id), group) in groups {
+            let spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
+                invalid_data!(
+                    "Cannot find partition spec {spec_id} for manifest {}",
+                    group[0].manifest_path
+                )
+            })?;
+            if !has_source_columns(spec, metadata.current_schema()) {
+                out.extend(group);
+                continue;
+            }
             for bin in pack_end(group, target_size, |m| {
                 u64::try_from(m.manifest_length).unwrap_or(0)
             }) {
@@ -115,7 +133,7 @@ impl ManifestMergeManager {
                 if bin.len() == 1 || (holds_first && bin.len() < min_count) {
                     out.extend(bin);
                 } else {
-                    out.push(self.merged_manifest(ctx, spec_id, &bin).await?);
+                    out.push(self.merged_manifest(ctx, spec, &bin).await?);
                 }
             }
         }
@@ -129,7 +147,7 @@ impl ManifestMergeManager {
     async fn merged_manifest(
         &mut self,
         ctx: &mut AttemptContext<'_>,
-        spec_id: i32,
+        spec: &PartitionSpecRef,
         bin: &[ManifestFile],
     ) -> Result<ManifestFile> {
         let key: Vec<ManifestKey> = bin.iter().map(ManifestKey::new).collect();
@@ -137,14 +155,7 @@ impl ManifestMergeManager {
             return Ok(merged.clone());
         }
 
-        let metadata = ctx.table.metadata();
-        let spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
-            invalid_data!(
-                "Cannot find partition spec {spec_id} for manifest {}",
-                bin[0].manifest_path
-            )
-        })?;
-        let schema = schema_of_spec(metadata, spec);
+        let schema = ctx.table.metadata().current_schema().clone();
         let path = ctx.next_manifest_path()?;
         let mut writer = new_manifest_writer(
             ctx.table,
@@ -154,7 +165,6 @@ impl ManifestMergeManager {
             schema.clone(),
             spec.clone(),
         )?;
-        let untyped = spec.untyped_fields(&schema)?;
         let mut manifests = read_manifests(ctx.table, bin, ctx.snapshot_id);
         while let Some(manifest) = manifests.try_next().await? {
             for entry in manifest.entries() {
@@ -163,7 +173,7 @@ impl ManifestMergeManager {
                     continue;
                 }
                 let mut entry = (**entry).clone();
-                retype(&mut entry.data_file, spec, &schema, &untyped)?;
+                retype(&mut entry.data_file, spec, &schema)?;
                 match entry.status() {
                     ManifestStatus::Deleted => writer.add_delete_entry(entry)?,
                     ManifestStatus::Added if own => writer.add_entry(entry)?,
@@ -178,24 +188,12 @@ impl ManifestMergeManager {
     }
 }
 
-/// The schema a merged manifest of `spec` is written under: the current one,
-/// as Java writes it, or the newest that has every source column of `spec`
-/// if the current one lacks one.
-fn schema_of_spec(metadata: &TableMetadata, spec: &PartitionSpec) -> SchemaRef {
-    let has_sources = |schema: &Schema| {
-        spec.fields()
-            .iter()
-            .all(|f| schema.field_by_id(f.source_id).is_some())
-    };
-    if has_sources(metadata.current_schema()) {
-        return metadata.current_schema().clone();
-    }
-    metadata
-        .schemas_iter()
-        .filter(|schema| has_sources(schema))
-        .max_by_key(|schema| schema.schema_id())
-        .unwrap_or(metadata.current_schema())
-        .clone()
+/// Whether `schema` has every column that a field of `spec` takes its value
+/// from. A void field takes none.
+fn has_source_columns(spec: &PartitionSpec, schema: &Schema) -> bool {
+    spec.fields()
+        .iter()
+        .all(|f| f.transform == Transform::Void || schema.field_by_id(f.source_id).is_some())
 }
 
 /// Gives `file`'s partition value and column bounds the types of `schema`.
@@ -203,18 +201,9 @@ fn schema_of_spec(metadata: &TableMetadata, spec: &PartitionSpec) -> SchemaRef {
 /// A manifest written under an older schema holds them in that schema's
 /// types, which a promotion such as `int` to `long` or `date` to `timestamp`
 /// has since changed. A merged manifest is decoded under `schema`, so its
-/// values must be encoded as `schema` types them. The partition values at
-/// `untyped` have no type in it, because no schema of the table has their
-/// source column any more; they become null, as in Java.
-fn retype(
-    file: &mut DataFile,
-    spec: &PartitionSpec,
-    schema: &Schema,
-    untyped: &[usize],
-) -> Result<()> {
-    file.partition = spec
-        .resolve(schema, file.partition.clone())?
-        .without(untyped);
+/// values must be encoded as `schema` types them.
+fn retype(file: &mut DataFile, spec: &PartitionSpec, schema: &Schema) -> Result<()> {
+    file.partition = spec.resolve(schema, file.partition.clone())?;
     for bounds in [&mut file.lower_bounds, &mut file.upper_bounds] {
         for (field_id, bound) in bounds.iter_mut() {
             let target = schema

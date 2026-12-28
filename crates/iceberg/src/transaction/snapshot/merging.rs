@@ -385,7 +385,7 @@ mod tests {
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
         ManifestContentType, ManifestStatus, NestedField, Operation, PartitionSpec, PrimitiveType,
         Schema, SnapshotRef, SortOrder, Struct, TableMetadataBuilder, TableProperties, Transform,
-        Type,
+        Type, UnboundPartitionField, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, data_file};
@@ -2332,83 +2332,10 @@ mod tests {
         ]);
     }
 
-    #[tokio::test]
-    async fn test_merged_manifest_of_a_spec_whose_source_column_was_dropped() {
-        use ManifestStatus::{Added, Existing};
-
-        let base = make_v2_minimal_table();
-        let (table, a) = commit(
-            &base,
-            adding(vec![data_file(&base, "test/a.parquet", 1)], vec![]),
-        )
-        .await;
-        let (table, b) = commit(
-            &table,
-            adding(vec![data_file(&base, "test/b.parquet", 1)], vec![]),
-        )
-        .await;
-        // The spec of a and b is identity(x); the table drops x for an
-        // unpartitioned spec.
-        let without_x = Schema::builder()
-            .with_fields(
-                table
-                    .metadata()
-                    .current_schema()
-                    .as_struct()
-                    .fields()
-                    .iter()
-                    .filter(|field| field.id != 1)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-            .build()
-            .unwrap();
-        let metadata = table
-            .metadata()
-            .clone()
-            .into_builder(None)
-            .add_default_partition_spec(PartitionSpec::unpartition_spec().into_unbound())
-            .unwrap()
-            .add_current_schema(without_x)
-            .unwrap()
-            .build()
-            .unwrap()
-            .metadata;
-        let table = table.into_builder().metadata(metadata).build().unwrap();
-        let mut c = data_file(&table, "test/c.parquet", 1);
-        c.partition = Struct::empty();
-
-        let (table, s3) = commit(&table, adding(vec![c], vec![])).await;
-
-        assert_eq!(listed_entries(&table, &s3).await, vec![
-            vec![listed(Added, "test/c.parquet", &s3)],
-            vec![
-                listed(Existing, "test/b.parquet", &b),
-                listed(Existing, "test/a.parquet", &a),
-            ],
-        ]);
-        // Written under the newest schema that still has x.
-        let list = table.manifest_list_reader(&s3).load().await.unwrap();
-        let merged = table
-            .manifest_reader()
-            .read(&list.entries()[1])
-            .await
-            .unwrap();
-        assert_eq!(merged.metadata().schema().schema_id(), 0);
-    }
-
-    /// As Java's `ExpireSnapshots` leaves a table that is asked to clean its metadata as well:
-    /// no schema has the source column of the old spec any more.
-    #[tokio::test]
-    async fn test_merged_manifest_of_a_spec_whose_source_column_no_schema_has() {
-        use ManifestStatus::{Added, Existing};
-
-        let base = make_v2_minimal_table();
-        let file = |path| adding(vec![data_file(&base, path, 1)], vec![]);
-        let (table, a) = commit(&base, file("test/a.parquet")).await;
-        let (table, b) = commit(&table, file("test/b.parquet")).await;
+    /// `table` partitioned by `spec`, without the column of id 1.
+    fn without_first_column(table: &Table, spec: UnboundPartitionSpec) -> Table {
         let fields = table.metadata().current_schema().as_struct().fields();
-        let without_x = Schema::builder()
+        let schema = Schema::builder()
             .with_fields(fields.iter().filter(|field| field.id != 1).cloned())
             .build()
             .unwrap();
@@ -2416,35 +2343,106 @@ mod tests {
             .metadata()
             .clone()
             .into_builder(None)
-            .add_default_partition_spec(PartitionSpec::unpartition_spec().into_unbound())
+            .add_default_partition_spec(spec)
             .unwrap()
-            .add_current_schema(without_x)
+            .add_current_schema(schema)
             .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_manifests_of_a_spec_whose_source_column_was_dropped_are_not_merged() {
+        use ManifestStatus::Added;
+
+        let base = make_v2_minimal_table();
+        let file = |path| adding(vec![data_file(&base, path, 1)], vec![]);
+        let (table, a) = commit(&base, file("test/a.parquet")).await;
+        let (table, b) = commit(&table, file("test/b.parquet")).await;
+        // The spec of a and b is identity(x).
+        let table = without_first_column(&table, PartitionSpec::unpartition_spec().into_unbound());
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
             .remove_schemas(&[0])
             .unwrap()
             .build()
             .unwrap()
             .metadata;
-        assert_eq!(metadata.schemas_iter().count(), 1);
-        let table = table.into_builder().metadata(metadata).build().unwrap();
-        let mut c = data_file(&table, "test/c.parquet", 1);
-        c.partition = Struct::empty();
+        let expired = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
 
-        let (table, s3) = commit(&table, adding(vec![c], vec![])).await;
+        // Java's `ExpireSnapshots` can remove the schema that had x as well.
+        for table in [table, expired] {
+            let mut c = data_file(&table, "test/c.parquet", 1);
+            c.partition = Struct::empty();
 
-        assert_eq!(listed_entries(&table, &s3).await, vec![
-            vec![listed(Added, "test/c.parquet", &s3)],
-            vec![
-                listed(Existing, "test/b.parquet", &b),
-                listed(Existing, "test/a.parquet", &a),
-            ],
-        ]);
-        let list = table.manifest_list_reader(&s3).load().await.unwrap();
-        let reader = table.manifest_reader();
-        let merged = reader.read(&list.entries()[1]).await.unwrap();
-        assert_eq!(merged.metadata().partition_spec().fields()[0].source_id, 1);
+            let (table, s3) = commit(&table, adding(vec![c], vec![])).await;
+
+            assert_eq!(listed_entries(&table, &s3).await, vec![
+                vec![listed(Added, "test/c.parquet", &s3)],
+                vec![listed(Added, "test/b.parquet", &b)],
+                vec![listed(Added, "test/a.parquet", &a)],
+            ]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merged_manifest_of_a_spec_with_a_void_field_without_its_source_column() {
+        use ManifestStatus::{Added, Existing};
+
+        // What format version 1 leaves of a partition by x that is not one any more.
+        let field = |source_id, field_id, name: &str, transform| {
+            UnboundPartitionField::builder()
+                .source_ids(vec![source_id])
+                .field_id(field_id)
+                .name(name)
+                .transform(transform)
+                .build()
+                .unwrap()
+        };
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_fields([
+                field(1, 1000, "x", Transform::Void),
+                field(2, 1001, "y", Transform::Identity),
+            ])
+            .unwrap()
+            .build();
+        let table = with_properties(without_first_column(&make_v1_table(), spec), &[(
+            TableProperties::PROPERTY_MANIFEST_MIN_MERGE_COUNT,
+            "2",
+        )]);
+        let partition = Struct::from_iter([None, Some(Literal::long(7))]);
+        let file = |path| {
+            let mut file = data_file(&table, path, 1);
+            file.partition = partition.clone();
+            adding(vec![file], vec![])
+        };
+        let (after, a) = commit(&table, file("test/a.parquet")).await;
+
+        let (after, b) = commit(&after, file("test/b.parquet")).await;
+
+        assert_eq!(listed_entries(&after, &b).await, vec![vec![
+            listed(Added, "test/b.parquet", &b),
+            listed(Existing, "test/a.parquet", &a),
+        ]]);
+        let list = after.manifest_list_reader(&b).load().await.unwrap();
+        let reader = after.manifest_reader();
+        let merged = reader.read(&list.entries()[0]).await.unwrap();
         for entry in merged.entries() {
-            assert_eq!(entry.data_file().partition(), &Struct::from_iter([None]));
+            assert_eq!(entry.data_file().partition(), &partition);
         }
     }
 }
