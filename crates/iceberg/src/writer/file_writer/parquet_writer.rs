@@ -400,7 +400,10 @@ impl SchemaVisitor for IndexByParquetPathName {
 /// The Arrow writer only adds the annotation itself with the `variant_experimental` feature of
 /// `parquet`, which also changes how every `parquet` user in the build reads `VARIANT` groups.
 /// Walking the schema here keeps the feature off.
-fn variant_parquet_schema(
+///
+/// Public for a program that writes Parquet files of its own, with the variants of a table:
+/// give it to [`ArrowWriterOptions::with_parquet_schema`].
+pub fn variant_parquet_schema(
     arrow_schema: &ArrowSchemaRef,
     props: &WriterProperties,
 ) -> Result<SchemaDescriptor> {
