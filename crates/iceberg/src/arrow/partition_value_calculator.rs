@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for the R package icebergr, from apache/iceberg-rust at 8fde49e2 (2026-12-24).
+// The history of the branch icebergr-0.4 says what was changed, and why:
+// https://github.com/PursuitOfDataScience/iceberg-rust
+
 //! Partition value calculation for Iceberg tables.
 //!
 //! This module provides utilities for calculating partition values from record batches
@@ -22,14 +26,14 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, StructArray};
+use arrow_array::{ArrayRef, RecordBatch, StructArray, new_null_array};
 use arrow_schema::DataType;
 
 use super::record_batch_projector::RecordBatchProjector;
 use super::type_to_arrow_type;
 use crate::Result;
 use crate::error::invalid_data;
-use crate::spec::{PartitionSpec, Schema, StructType, Type};
+use crate::spec::{PartitionSpec, Schema, StructType, Transform, Type};
 use crate::transform::{BoxedTransformFunction, create_transform_function};
 
 /// Calculator for partition values in Iceberg tables.
@@ -39,7 +43,9 @@ use crate::transform::{BoxedTransformFunction, create_transform_function};
 #[derive(Debug)]
 pub struct PartitionValueCalculator {
     projector: RecordBatchProjector,
-    transform_functions: Vec<BoxedTransformFunction>,
+    /// The transform of each partition field, or `None` for a void one, which is null whatever its
+    /// source column has. That column may have been dropped, so it is not looked for.
+    transform_functions: Vec<Option<BoxedTransformFunction>>,
     partition_type: StructType,
     partition_arrow_type: DataType,
 }
@@ -70,16 +76,20 @@ impl PartitionValueCalculator {
         }
 
         // Create transform functions for each partition field
-        let transform_functions: Vec<BoxedTransformFunction> = partition_spec
+        let transform_functions = partition_spec
             .fields()
             .iter()
-            .map(|pf| create_transform_function(&pf.transform))
+            .map(|pf| match pf.transform {
+                Transform::Void => Ok(None),
+                transform => create_transform_function(&transform).map(Some),
+            })
             .collect::<Result<Vec<_>>>()?;
 
         // Extract source field IDs for projection
         let source_field_ids: Vec<i32> = partition_spec
             .fields()
             .iter()
+            .filter(|pf| pf.transform != Transform::Void)
             .map(|pf| pf.source_id)
             .collect();
 
@@ -134,7 +144,7 @@ impl PartitionValueCalculator {
     /// - StructArray construction fails
     pub fn calculate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
         // Project source columns from the batch
-        let source_columns = self.projector.project_column(batch.columns())?;
+        let mut source_columns = self.projector.project_column(batch.columns())?.into_iter();
 
         // Get expected struct fields for the result
         let expected_struct_fields = match &self.partition_arrow_type {
@@ -146,8 +156,16 @@ impl PartitionValueCalculator {
 
         // Apply transforms to each source column
         let mut partition_values = Vec::with_capacity(self.transform_functions.len());
-        for (source_column, transform_fn) in source_columns.iter().zip(&self.transform_functions) {
-            let partition_value = transform_fn.transform(source_column.clone())?;
+        for (field, transform_fn) in expected_struct_fields.iter().zip(&self.transform_functions) {
+            let partition_value = match transform_fn {
+                Some(transform_fn) => {
+                    let source_column = source_columns.next().ok_or_else(|| {
+                        invalid_data!("No source column for partition field {}", field.name())
+                    })?;
+                    transform_fn.transform(source_column)?
+                }
+                None => new_null_array(field.data_type(), batch.num_rows()),
+            };
             partition_values.push(partition_value);
         }
 
@@ -272,6 +290,56 @@ mod tests {
                     None,
                     Some(b"z"),
                 ])),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            result.as_any().downcast_ref::<StructArray>().unwrap(),
+            &expected
+        );
+    }
+
+    #[test]
+    fn test_partition_calculator_void_field_with_and_without_its_source_column() {
+        // A table of format version 1 keeps a dropped partition field as a void one, also when it
+        // drops the source column (3) as well.
+        let table_schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let partition_spec: PartitionSpec = serde_json::from_str(
+            r#"{"spec-id":2,"fields":[
+                {"name":"gone","transform":"void","source-id":3,"field-id":1000},
+                {"name":"id","transform":"identity","source-id":1,"field-id":1001},
+                {"name":"name","transform":"void","source-id":2,"field-id":1002}]}"#,
+        )
+        .unwrap();
+        let calculator = PartitionValueCalculator::try_new(&partition_spec, &table_schema).unwrap();
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(arrow_schema, vec![
+            Arc::new(Int32Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ])
+        .unwrap();
+        let result = calculator.calculate(&batch).unwrap();
+
+        let DataType::Struct(expected_fields) = calculator.partition_arrow_type() else {
+            unreachable!()
+        };
+        let expected = StructArray::try_new(
+            expected_fields.clone(),
+            vec![
+                new_null_array(&DataType::Null, 2),
+                Arc::new(Int32Array::from(vec![10, 20])),
+                new_null_array(&DataType::Utf8, 2),
             ],
             None,
         )
