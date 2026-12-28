@@ -25,7 +25,7 @@ use std::sync::Arc;
 use futures::channel::mpsc::Sender;
 use futures::{SinkExt, StreamExt, TryFutureExt, TryStreamExt};
 
-use crate::delete_file_index::DeleteFileIndex;
+use crate::delete_file_index::{DeleteFileIndex, UntypedPartitionFields};
 use crate::expr::{Bind, BoundPredicate, Predicate};
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
@@ -315,6 +315,18 @@ pub(crate) struct PlanContext {
 }
 
 impl PlanContext {
+    /// The partition fields of the table's specs that have no type in the scan's schema.
+    pub(crate) fn untyped_partition_fields(&self) -> UntypedPartitionFields {
+        self.table_metadata
+            .partition_specs_iter()
+            .filter_map(|spec| {
+                // A spec that does not fit the schema is an error where its files are planned.
+                let untyped = spec.untyped_fields(&self.snapshot_schema).ok()?;
+                (!untyped.is_empty()).then(|| (spec.spec_id(), untyped))
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) async fn get_manifest_list(&self) -> Result<Arc<ManifestList>> {
         self.manifest_list_reader.load().await

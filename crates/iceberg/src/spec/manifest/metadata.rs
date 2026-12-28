@@ -26,7 +26,7 @@ use typed_builder::TypedBuilder;
 
 use super::{FormatVersion, ManifestContentType, PartitionSpec, Schema};
 use crate::error::{Result, invalid_data};
-use crate::spec::{PartitionField, SchemaId, SchemaRef, UnboundPartitionSpec};
+use crate::spec::{PartitionField, SchemaId, SchemaRef};
 
 /// Meta data of a manifest that is stored in the key-value metadata of the Avro file
 #[derive(Debug, PartialEq, Clone, Eq, TypedBuilder)]
@@ -84,11 +84,7 @@ impl ManifestMetadata {
                 })
                 .transpose()?
                 .unwrap_or(0);
-            UnboundPartitionSpec {
-                spec_id: Some(spec_id),
-                fields: fields.into_iter().map(|f| f.into_unbound()).collect(),
-            }
-            .bind(schema.clone())?
+            PartitionSpec::from_written(spec_id, fields)?
         };
         let format_version = if let Some(bs) = meta.get("format-version") {
             serde_json::from_slice::<FormatVersion>(bs).map_err(|err| {
@@ -203,5 +199,55 @@ mod tests {
             content: ManifestContentType::Data,
         };
         assert_eq!(metadata, expected);
+    }
+
+    /// The metadata of a manifest with `fields` as its partition spec, under a schema with the
+    /// columns `id` (2) and `ts` (4) of a table that has dropped 1 and 3.
+    fn metadata_after_dropping_columns(fields: &str) -> HashMap<String, Vec<u8>> {
+        let schema = r#"{"type":"struct","schema-id":2,"fields":[
+            {"id":2,"name":"id","required":true,"type":"long"},
+            {"id":4,"name":"ts","required":false,"type":"string"}]}"#;
+        HashMap::from([
+            ("schema".to_string(), schema.as_bytes().to_vec()),
+            ("partition-spec".to_string(), fields.as_bytes().to_vec()),
+            ("partition-spec-id".to_string(), b"0".to_vec()),
+            ("format-version".to_string(), b"2".to_vec()),
+            ("content".to_string(), b"data".to_vec()),
+        ])
+    }
+
+    #[rstest]
+    #[case::identity(r#"[{"name":"g","transform":"identity","source-id":1,"field-id":1000}]"#)]
+    #[case::day(r#"[{"name":"g_day","transform":"day","source-id":1,"field-id":1000}]"#)]
+    #[case::beside_a_column_that_is_there(
+        r#"[{"name":"g","transform":"truncate[3]","source-id":1,"field-id":1000},
+            {"name":"id_bucket","transform":"bucket[4]","source-id":2,"field-id":1001}]"#
+    )]
+    #[case::name_given_to_another_column(
+        r#"[{"name":"ts","transform":"identity","source-id":3,"field-id":1000}]"#
+    )]
+    fn test_parse_accepts_a_spec_whose_source_column_was_dropped(#[case] fields: &str) {
+        let metadata = ManifestMetadata::parse(&metadata_after_dropping_columns(fields)).unwrap();
+
+        let expected: PartitionSpec =
+            serde_json::from_str(&format!(r#"{{"spec-id":0,"fields":{fields}}}"#)).unwrap();
+        assert_eq!(metadata.partition_spec(), &expected);
+    }
+
+    #[rstest]
+    #[case::name(
+        r#"[{"name":"g","transform":"identity","source-id":1,"field-id":1000},
+            {"name":"g","transform":"bucket[4]","source-id":2,"field-id":1001}]"#,
+        "Cannot use partition name more than once: g"
+    )]
+    #[case::field_id(
+        r#"[{"name":"g","transform":"identity","source-id":1,"field-id":1000},
+            {"name":"h","transform":"bucket[4]","source-id":2,"field-id":1000}]"#,
+        "Cannot use field id more than once in one PartitionSpec: 1000"
+    )]
+    fn test_parse_rejects_a_spec_that_repeats(#[case] fields: &str, #[case] message: &str) {
+        let error = ManifestMetadata::parse(&metadata_after_dropping_columns(fields)).unwrap_err();
+
+        assert_eq!(error.message(), message);
     }
 }

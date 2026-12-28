@@ -136,6 +136,42 @@ impl PartitionSpec {
         Ok(StructType::new(struct_fields))
     }
 
+    /// Create the spec of a manifest from what the manifest says of it.
+    ///
+    /// It is not compared with the schema in the manifest, which may lack a source column or have
+    /// given its name to another one: a table can drop a column that only an older spec reads,
+    /// and what Java writes about the files of that spec from then on has the schema without it.
+    /// Java's `ManifestReader` does not compare them either.
+    pub(crate) fn from_written(spec_id: i32, fields: Vec<PartitionField>) -> Result<Self> {
+        if let Some(field) = fields.iter().duplicates_by(|f| &f.name).next() {
+            return Err(invalid_data!(
+                "Cannot use partition name more than once: {}",
+                field.name
+            ));
+        }
+        if let Some(field) = fields.iter().duplicates_by(|f| f.field_id).next() {
+            return Err(invalid_data!(
+                "Cannot use field id more than once in one PartitionSpec: {}",
+                field.field_id
+            ));
+        }
+        Ok(Self { spec_id, fields })
+    }
+
+    /// Returns the positions of the fields that have no type under `schema`: identity and
+    /// truncate fields whose source column was dropped.
+    ///
+    /// A manifest of this spec that is written afterwards can have null for their values, so a
+    /// null there does not tell what the value is.
+    pub(crate) fn untyped_fields(&self, schema: &Schema) -> Result<Vec<usize>> {
+        let partition_type = self.partition_type(schema)?;
+        Ok(partition_type
+            .fields()
+            .iter()
+            .positions(|f| f.field_type.as_primitive_type() == Some(&PrimitiveType::Unknown))
+            .collect())
+    }
+
     /// Convert to unbound partition spec
     pub fn into_unbound(self) -> UnboundPartitionSpec {
         self.into()

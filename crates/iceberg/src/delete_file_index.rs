@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for the R package icebergr, from apache/iceberg-rust at 8fde49e2 (2026-12-24).
+// The history of the branch icebergr-0.4 says what was changed, and why:
+// https://github.com/PursuitOfDataScience/iceberg-rust
+
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
@@ -59,10 +64,32 @@ struct PopulatedDeleteFileIndex {
     eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_path: HashMap<String, Vec<Arc<DeleteFileContext>>>,
+    untyped_fields: UntypedPartitionFields,
     // V3 deletion vectors, keyed by the data file they apply to (referenced_data_file). At most
     // one exists per data file per snapshot, and when one applies it supersedes any position
     // delete files for that data file, partition-scoped or path-scoped alike.
     dvs_by_referenced_data_file: HashMap<String, Arc<DeleteFileContext>>,
+}
+
+/// For partition specs that have such fields, by their id: the positions of the fields whose
+/// source column was dropped and whose type went with it.
+///
+/// A manifest that was written before the column was dropped has the values of such a field, and
+/// one that Java wrote afterwards has null for all of them. So a data file can have the one and
+/// its deletes the other. A null there matches every value: that a value is not known any more
+/// must not bring deleted rows back.
+pub(crate) type UntypedPartitionFields = HashMap<i32, Vec<usize>>;
+
+/// Returns the key under which deletes are found by `partition` of the spec `spec_id`.
+fn partition_key<'a>(
+    untyped_fields: &UntypedPartitionFields,
+    spec_id: i32,
+    partition: &'a Struct,
+) -> Cow<'a, Struct> {
+    match untyped_fields.get(&spec_id) {
+        Some(untyped) => Cow::Owned(partition.clone().without(untyped)),
+        None => Cow::Borrowed(partition),
+    }
 }
 
 /// Determines the single data file referenced by a position delete file, if any.
@@ -109,6 +136,7 @@ impl DeleteFileIndex {
     pub(crate) fn new(
         runtime: Runtime,
         ignore_file_sizes: bool,
+        untyped_fields: UntypedPartitionFields,
     ) -> (DeleteFileIndex, Sender<DeleteFileContext>) {
         // TODO: what should the channel limit be?
         let (tx, rx) = channel(10);
@@ -124,7 +152,8 @@ impl DeleteFileIndex {
                 let delete_files: Vec<DeleteFileContext> =
                     delete_file_stream.collect::<Vec<_>>().await;
 
-                let new_state = match PopulatedDeleteFileIndex::new(delete_files) {
+                let index = PopulatedDeleteFileIndex::build(delete_files, untyped_fields);
+                let new_state = match index {
                     Ok(index) => DeleteFileIndexState::Populated(Box::new(index)),
                     Err(err) => DeleteFileIndexState::Failed(Box::new(err)),
                 };
@@ -203,6 +232,11 @@ impl DeleteFileIndex {
 }
 
 impl PopulatedDeleteFileIndex {
+    #[cfg(test)]
+    fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
+        Self::build(files, HashMap::new())
+    }
+
     /// Creates a new populated delete file index from a list of delete file contexts, which
     /// allows for fast lookup when determining which delete files apply to a given data file.
     ///
@@ -217,7 +251,10 @@ impl PopulatedDeleteFileIndex {
     ///    their manifest entry.
     /// 4. Equality deletes stored with an unpartitioned spec are applied as global
     ///    deletes, per the spec. All other equality deletes are indexed by partition.
-    fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
+    fn build(
+        files: Vec<DeleteFileContext>,
+        untyped_fields: UntypedPartitionFields,
+    ) -> Result<PopulatedDeleteFileIndex> {
         let mut eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
         let mut pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
@@ -233,7 +270,8 @@ impl PopulatedDeleteFileIndex {
             let arc_ctx = Arc::new(ctx);
 
             let data_file = arc_ctx.manifest_entry.data_file();
-            let partition = data_file.partition();
+            let spec_id = arc_ctx.partition_spec_id;
+            let partition = partition_key(&untyped_fields, spec_id, data_file.partition());
 
             match arc_ctx.manifest_entry.content_type() {
                 DataContentType::PositionDeletes => {
@@ -266,7 +304,7 @@ impl PopulatedDeleteFileIndex {
                         pos_deletes_by_path.entry(path).or_default().push(arc_ctx);
                     } else {
                         pos_deletes_by_partition
-                            .entry(partition.clone())
+                            .entry(partition.into_owned())
                             .or_default()
                             .push(arc_ctx);
                     }
@@ -285,7 +323,7 @@ impl PopulatedDeleteFileIndex {
                         global_equality_deletes.push(arc_ctx);
                     } else {
                         eq_deletes_by_partition
-                            .entry(partition.clone())
+                            .entry(partition.into_owned())
                             .or_default()
                             .push(arc_ctx);
                     }
@@ -299,8 +337,29 @@ impl PopulatedDeleteFileIndex {
             eq_deletes_by_partition,
             pos_deletes_by_partition,
             pos_deletes_by_path,
+            untyped_fields,
             dvs_by_referenced_data_file,
         })
+    }
+
+    /// Whether `delete` is of the partition that `data_file` is in; see
+    /// [`UntypedPartitionFields`].
+    fn same_partition(&self, data_file: &DataFile, delete: &DeleteFileContext) -> bool {
+        let spec_id = data_file.partition_spec_id;
+        let untyped = self.untyped_fields.get(&spec_id);
+        let (of_file, of_delete) = (
+            data_file.partition(),
+            delete.manifest_entry.data_file().partition(),
+        );
+        spec_id == delete.partition_spec_id
+            && (of_file == of_delete
+                || untyped.is_some_and(|untyped| {
+                    let fields = of_file.iter().zip(of_delete.iter());
+                    of_file.fields().len() == of_delete.fields().len()
+                        && fields.enumerate().all(|(position, (a, b))| {
+                            a == b || (a.is_none() || b.is_none()) && untyped.contains(&position)
+                        })
+                }))
     }
 
     /// Determine all the delete files that apply to the provided `DataFile`.
@@ -316,6 +375,11 @@ impl PopulatedDeleteFileIndex {
         seq_num: Option<i64>,
     ) -> Result<Vec<FileScanTaskDeleteFile>> {
         let mut results = vec![];
+        let partition = partition_key(
+            &self.untyped_fields,
+            data_file.partition_spec_id,
+            data_file.partition(),
+        );
 
         for delete in self.global_equality_deletes.iter().filter(|&delete| {
             // filter that returns true if the provided delete file's sequence number is **greater than** `seq_num`
@@ -326,13 +390,13 @@ impl PopulatedDeleteFileIndex {
             results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
         }
 
-        if let Some(deletes) = self.eq_deletes_by_partition.get(data_file.partition()) {
+        if let Some(deletes) = self.eq_deletes_by_partition.get(partition.as_ref()) {
             for delete in deletes.iter().filter(|&delete| {
                 // filter that returns true if the provided delete file's sequence number is **greater than** `seq_num`
                 seq_num
                     .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                     .unwrap_or_else(|| true)
-                    && data_file.partition_spec_id == delete.partition_spec_id
+                    && self.same_partition(data_file, delete)
             }) {
                 results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
             }
@@ -348,9 +412,7 @@ impl PopulatedDeleteFileIndex {
             // A file path belongs to exactly one partition for its lifetime, so an exact path
             // match already implies partition equality; this checks that the manifest agrees,
             // per the spec's explicit partition-equality condition for deletion vectors.
-            if data_file.partition() != dv_data_file.partition()
-                || data_file.partition_spec_id != dv.partition_spec_id
-            {
+            if !self.same_partition(data_file, dv) {
                 return Err(invalid_data!(
                     "deletion vector {} references data file {} but its partition (spec {}, {:?}) does not match the data file's partition (spec {}, {:?})",
                     dv.manifest_entry.file_path(),
@@ -375,7 +437,7 @@ impl PopulatedDeleteFileIndex {
             return Ok(results);
         }
 
-        if let Some(deletes) = self.pos_deletes_by_partition.get(data_file.partition()) {
+        if let Some(deletes) = self.pos_deletes_by_partition.get(partition.as_ref()) {
             for delete in deletes
                 .iter()
                 // filter that returns true if the provided delete file's sequence number is **greater than or equal to** `seq_num`
@@ -383,7 +445,7 @@ impl PopulatedDeleteFileIndex {
                     seq_num
                         .map(|seq_num| delete.manifest_entry.sequence_number() >= Some(seq_num))
                         .unwrap_or_else(|| true)
-                        && data_file.partition_spec_id == delete.partition_spec_id
+                        && self.same_partition(data_file, delete)
                 })
             {
                 results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
@@ -1412,7 +1474,7 @@ mod tests {
         let dv_1 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
         let dv_2 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
 
-        let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), false);
+        let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), false, HashMap::new());
         tx.try_send(DeleteFileContext {
             manifest_entry: build_added_manifest_entry(5, &dv_1).into(),
             partition_spec_id: spec_id,
@@ -1452,7 +1514,8 @@ mod tests {
         ];
 
         for (ignore_file_sizes, expected) in [(false, Some(100)), (true, None)] {
-            let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), ignore_file_sizes);
+            let (index, mut tx) =
+                DeleteFileIndex::new(Runtime::current(), ignore_file_sizes, HashMap::new());
             for delete in &deletes {
                 tx.try_send(DeleteFileContext {
                     manifest_entry: build_added_manifest_entry(1, delete).into(),
@@ -1587,5 +1650,70 @@ mod tests {
             .sequence_number(data_seq_number)
             .data_file(file.clone())
             .build()
+    }
+
+    /// The deletes that apply to a file in `data` of a spec with a dropped source column in its
+    /// first field, out of a position delete, an equality delete and a deletion vector in
+    /// `deletes`: how many files, or the error.
+    fn applied_after_dropping_a_source(
+        data: [Option<Literal>; 2],
+        deletes: [Option<Literal>; 2],
+        with_deletion_vector: bool,
+    ) -> Result<usize> {
+        let spec_id = 1;
+        let fields = r#"[{"name":"g","transform":"identity","source-id":1,"field-id":1000},
+            {"name":"n","transform":"identity","source-id":2,"field-id":1001}]"#;
+        let fields = serde_json::from_str(fields).unwrap();
+        let spec = Arc::new(PartitionSpec::from_written(spec_id, fields).unwrap());
+        let data_file = build_partitioned_data_file(&Struct::from_iter(data), spec_id);
+        let partition = Struct::from_iter(deletes);
+        let mut files = vec![
+            build_partitioned_pos_delete(&partition, spec_id),
+            build_partitioned_eq_delete(&partition, spec_id),
+        ];
+        if with_deletion_vector {
+            files.push(build_deletion_vector(
+                data_file.file_path(),
+                &partition,
+                spec_id,
+            ));
+        }
+        let contexts = files
+            .iter()
+            .map(|file| DeleteFileContext {
+                manifest_entry: build_added_manifest_entry(5, file).into(),
+                partition_spec_id: spec_id,
+                partition_spec: Some(spec.clone()),
+            })
+            .collect();
+        let index = PopulatedDeleteFileIndex::build(contexts, HashMap::from([(spec_id, vec![0])]))?;
+        Ok(index.get_deletes_for_data_file(&data_file, Some(0))?.len())
+    }
+
+    #[test]
+    fn test_deletes_apply_to_files_whose_partition_value_was_lost() {
+        let (a, b) = (Some(Literal::string("a")), Some(Literal::string("b")));
+        let (one, two) = (Some(Literal::int(1)), Some(Literal::int(2)));
+        let applied = applied_after_dropping_a_source;
+        let of = |x: &Option<Literal>, y: &Option<Literal>| [x.clone(), y.clone()];
+
+        // Known on both sides: only the deletes of the same partition.
+        assert_eq!(applied(of(&a, &one), of(&a, &one), false).unwrap(), 2);
+        assert_eq!(applied(of(&a, &one), of(&b, &one), false).unwrap(), 0);
+        // Lost on either side, or on both.
+        assert_eq!(applied(of(&None, &one), of(&a, &one), false).unwrap(), 2);
+        assert_eq!(applied(of(&a, &one), of(&None, &one), false).unwrap(), 2);
+        assert_eq!(applied(of(&None, &one), of(&None, &one), false).unwrap(), 2);
+        // The field whose column is still there has to be the same as ever.
+        assert_eq!(applied(of(&None, &one), of(&a, &two), false).unwrap(), 0);
+        assert_eq!(applied(of(&a, &None), of(&a, &one), false).unwrap(), 0);
+
+        // The equality delete and the deletion vector, which replaces the position delete.
+        assert_eq!(applied(of(&None, &one), of(&a, &one), true).unwrap(), 2);
+        assert_eq!(applied(of(&a, &one), of(&None, &one), true).unwrap(), 2);
+        let error = applied(of(&a, &one), of(&b, &one), true).unwrap_err();
+        assert!(error.message().contains("does not match the data file"));
+        let error = applied(of(&None, &one), of(&a, &two), true).unwrap_err();
+        assert!(error.message().contains("does not match the data file"));
     }
 }

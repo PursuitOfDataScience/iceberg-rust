@@ -154,6 +154,7 @@ impl ManifestMergeManager {
             schema.clone(),
             spec.clone(),
         )?;
+        let untyped = spec.untyped_fields(&schema)?;
         let mut manifests = read_manifests(ctx.table, bin, ctx.snapshot_id);
         while let Some(manifest) = manifests.try_next().await? {
             for entry in manifest.entries() {
@@ -162,7 +163,7 @@ impl ManifestMergeManager {
                     continue;
                 }
                 let mut entry = (**entry).clone();
-                retype(&mut entry.data_file, spec, &schema)?;
+                retype(&mut entry.data_file, spec, &schema, &untyped)?;
                 match entry.status() {
                     ManifestStatus::Deleted => writer.add_delete_entry(entry)?,
                     ManifestStatus::Added if own => writer.add_entry(entry)?,
@@ -202,9 +203,18 @@ fn schema_of_spec(metadata: &TableMetadata, spec: &PartitionSpec) -> SchemaRef {
 /// A manifest written under an older schema holds them in that schema's
 /// types, which a promotion such as `int` to `long` or `date` to `timestamp`
 /// has since changed. A merged manifest is decoded under `schema`, so its
-/// values must be encoded as `schema` types them.
-fn retype(file: &mut DataFile, spec: &PartitionSpec, schema: &Schema) -> Result<()> {
-    file.partition = spec.resolve(schema, file.partition.clone())?;
+/// values must be encoded as `schema` types them. The partition values at
+/// `untyped` have no type in it, because no schema of the table has their
+/// source column any more; they become null, as in Java.
+fn retype(
+    file: &mut DataFile,
+    spec: &PartitionSpec,
+    schema: &Schema,
+    untyped: &[usize],
+) -> Result<()> {
+    file.partition = spec
+        .resolve(schema, file.partition.clone())?
+        .without(untyped);
     for bounds in [&mut file.lower_bounds, &mut file.upper_bounds] {
         for (field_id, bound) in bounds.iter_mut() {
             let target = schema

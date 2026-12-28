@@ -2396,4 +2396,55 @@ mod tests {
             .unwrap();
         assert_eq!(merged.metadata().schema().schema_id(), 0);
     }
+
+    /// As Java's `ExpireSnapshots` leaves a table that is asked to clean its metadata as well:
+    /// no schema has the source column of the old spec any more.
+    #[tokio::test]
+    async fn test_merged_manifest_of_a_spec_whose_source_column_no_schema_has() {
+        use ManifestStatus::{Added, Existing};
+
+        let base = make_v2_minimal_table();
+        let file = |path| adding(vec![data_file(&base, path, 1)], vec![]);
+        let (table, a) = commit(&base, file("test/a.parquet")).await;
+        let (table, b) = commit(&table, file("test/b.parquet")).await;
+        let fields = table.metadata().current_schema().as_struct().fields();
+        let without_x = Schema::builder()
+            .with_fields(fields.iter().filter(|field| field.id != 1).cloned())
+            .build()
+            .unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_default_partition_spec(PartitionSpec::unpartition_spec().into_unbound())
+            .unwrap()
+            .add_current_schema(without_x)
+            .unwrap()
+            .remove_schemas(&[0])
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata.schemas_iter().count(), 1);
+        let table = table.into_builder().metadata(metadata).build().unwrap();
+        let mut c = data_file(&table, "test/c.parquet", 1);
+        c.partition = Struct::empty();
+
+        let (table, s3) = commit(&table, adding(vec![c], vec![])).await;
+
+        assert_eq!(listed_entries(&table, &s3).await, vec![
+            vec![listed(Added, "test/c.parquet", &s3)],
+            vec![
+                listed(Existing, "test/b.parquet", &b),
+                listed(Existing, "test/a.parquet", &a),
+            ],
+        ]);
+        let list = table.manifest_list_reader(&s3).load().await.unwrap();
+        let reader = table.manifest_reader();
+        let merged = reader.read(&list.entries()[1]).await.unwrap();
+        assert_eq!(merged.metadata().partition_spec().fields()[0].source_id, 1);
+        for entry in merged.entries() {
+            assert_eq!(entry.data_file().partition(), &Struct::from_iter([None]));
+        }
+    }
 }

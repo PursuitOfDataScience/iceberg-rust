@@ -632,8 +632,11 @@ impl TableScan {
         // used to stream the planned data file results back to the caller
         let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
 
-        let (delete_file_idx, delete_file_tx) =
-            DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
+        let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(
+            self.runtime.clone(),
+            plan_context.ignore_delete_file_sizes,
+            plan_context.untyped_partition_fields(),
+        );
 
         let manifest_lists = plan_context
             .get_manifest_lists(concurrency_limit_manifest_files)
