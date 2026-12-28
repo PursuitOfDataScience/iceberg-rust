@@ -611,7 +611,7 @@ pub(crate) fn create_primitive_array_single_element(
 ///
 /// This is used for creating non-constant arrays where we need the same value
 /// repeated for each row.
-pub(crate) fn create_primitive_array_repeated(
+pub fn create_primitive_array_repeated(
     data_type: &DataType,
     prim_lit: Option<&PrimitiveLiteral>,
     num_rows: usize,
