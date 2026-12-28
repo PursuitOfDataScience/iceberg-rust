@@ -61,7 +61,7 @@ impl Operation {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone)]
 /// Summarises the changes in the snapshot.
 pub struct Summary {
     /// The type of operation in the snapshot
@@ -240,9 +240,13 @@ pub(super) mod _serde {
         pub snapshot_id: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub parent_snapshot_id: Option<i64>,
+        /// Java leaves out the zero of a snapshot from format version 1.
+        #[serde(default)]
         pub sequence_number: i64,
         pub timestamp_ms: i64,
         pub manifest_list: String,
+        /// A snapshot from format version 1 need not have one.
+        #[serde(default)]
         pub summary: Summary,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub schema_id: Option<SchemaId>,
@@ -261,10 +265,13 @@ pub(super) mod _serde {
         pub snapshot_id: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub parent_snapshot_id: Option<i64>,
+        /// Java leaves out the zero of a snapshot from format version 1.
         #[serde(default)]
         pub sequence_number: i64,
         pub timestamp_ms: i64,
         pub manifest_list: String,
+        /// A snapshot from format version 1 need not have one.
+        #[serde(default)]
         pub summary: Summary,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub schema_id: Option<SchemaId>,
@@ -493,7 +500,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use crate::spec::TableMetadata;
-    use crate::spec::snapshot::_serde::SnapshotV1;
+    use crate::spec::snapshot::_serde::{SnapshotV1, SnapshotV2, SnapshotV3};
     use crate::spec::snapshot::{Operation, Snapshot, Summary};
 
     #[test]
@@ -578,6 +585,18 @@ mod tests {
                 .get("added-files"),
             Some(&"5".to_string())
         );
+    }
+
+    #[test]
+    fn test_snapshot_from_v1_in_later_versions() {
+        // As Java writes it once the table has been upgraded.
+        let record = r#"{"snapshot-id":1,"timestamp-ms":2,"manifest-list":"s3://b/s1.avro"}"#;
+        let v2 = Snapshot::from(serde_json::from_str::<SnapshotV2>(record).unwrap());
+        let v3 = Snapshot::from(serde_json::from_str::<SnapshotV3>(record).unwrap());
+        assert_eq!(v2, v3);
+        assert_eq!(v3.sequence_number(), 0);
+        assert_eq!(*v3.summary(), Summary::default());
+        assert_eq!(v3.row_range(), None);
     }
 
     #[test]
