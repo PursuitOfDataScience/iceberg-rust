@@ -1549,7 +1549,7 @@ mod tests {
             .unwrap();
 
         // Metrics: the counts of a variant come from its `metadata` leaf and it has no bounds.
-        // What is in a list or a map has no counts and no bounds.
+        // What is in a list or a map has no counts.
         assert_eq!(data_file.record_count(), 6);
         assert_eq!(
             *data_file.value_counts(),
@@ -1561,11 +1561,11 @@ mod tests {
         );
         assert_eq!(
             *data_file.lower_bounds(),
-            HashMap::from([(1, Datum::int(1))])
+            HashMap::from([(1, Datum::int(1)), (8, Datum::string("k0"))])
         );
         assert_eq!(
             *data_file.upper_bounds(),
-            HashMap::from([(1, Datum::int(6))])
+            HashMap::from([(1, Datum::int(6)), (8, Datum::string("k3"))])
         );
 
         // Parquet schema: every variant group carries the `VARIANT` logical type, version 1, and
